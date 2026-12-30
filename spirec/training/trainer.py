@@ -197,6 +197,36 @@ class Trainer:
         self.telemetry.log("VAL_EPOCH", epoch)
         return eval_metrics
 
+    def save_if_best(self, epoch: int, val_loss: float) -> bool:
+        """Writes the best-model checkpoint if val_loss improves on earlier epochs."""
+        if not val_loss < self.best_val_loss:
+            return False
+
+        self.best_val_loss = val_loss
+        best_path = os.path.join(
+            self.checkpoint_dir, f"{self.cfg.model.name}_best.pt"
+        )
+        # To save weights cleanly when using DataParallel:
+        state_dict_model = (
+            self.model.module.state_dict()
+            if hasattr(self.model, "module")
+            else self.model.state_dict()
+        )
+        torch.save(
+            {
+                "epoch": epoch,
+                "model_state_dict": state_dict_model,
+                "optimizer_state_dict": self.optimizer.state_dict(),
+                "config": self.cfg.to_dict(),
+                "val_loss": val_loss,
+            },
+            best_path,
+        )
+        logger.info(
+            f"[*] Checkpoint saved (Epoch {epoch:03d} Best Loss: {val_loss:.5f}) -> {best_path}"
+        )
+        return True
+
     def fit(self, num_epochs: int) -> None:
         logger.info(
             f"Starting training run: {self.cfg.model.name} for {num_epochs} epochs."
@@ -209,32 +239,7 @@ class Trainer:
             val_loss = val_metrics.get(
                 "total_loss", train_metrics.get("total_loss", 0.0)
             )
-            is_best = val_loss < self.best_val_loss
-
-            if is_best:
-                self.best_val_loss = val_loss
-                best_path = os.path.join(
-                    self.checkpoint_dir, f"{self.cfg.model.name}_best.pt"
-                )
-                # To save weights cleanly when using DataParallel:
-                state_dict_model = (
-                    self.model.module.state_dict()
-                    if hasattr(self.model, "module")
-                    else self.model.state_dict()
-                )
-                torch.save(
-                    {
-                        "epoch": epoch,
-                        "model_state_dict": state_dict_model,
-                        "optimizer_state_dict": self.optimizer.state_dict(),
-                        "config": self.cfg.to_dict(),
-                        "val_loss": val_loss,
-                    },
-                    best_path,
-                )
-                logger.info(
-                    f"[*] Checkpoint saved (Epoch {epoch:03d} Best Loss: {val_loss:.5f}) -> {best_path}"
-                )
+            self.save_if_best(epoch, val_loss)
 
             metrics_summary = " | ".join(
                 [f"Train Loss: {train_metrics.get('total_loss', 0.0):.4f}"]
