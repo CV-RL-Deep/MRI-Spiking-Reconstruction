@@ -137,15 +137,23 @@ class Config:
     @classmethod
     def load(cls, filepath: str) -> "Config":
         with open(filepath, "r") as stream:
-            payload = json.load(stream)
+            return cls.from_dict(json.load(stream))
 
+    @classmethod
+    def from_dict(cls, payload: dict) -> "Config":
         config = cls()
         for section, parameters in payload.items():
-            if hasattr(config, section):
-                sub_config = getattr(config, section)
-                for key, val in parameters.items():
-                    if hasattr(sub_config, key):
-                        setattr(sub_config, key, val)
+            if not hasattr(config, section):
+                continue
+            if not isinstance(parameters, dict):
+                setattr(config, section, parameters)
+                continue
+            sub_config = getattr(config, section)
+            for key, val in parameters.items():
+                if hasattr(sub_config, key):
+                    # JSON has no tuples
+                    val = tuple(val) if isinstance(val, list) else val
+                    setattr(sub_config, key, val)
         return config
 
 

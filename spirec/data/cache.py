@@ -101,6 +101,10 @@ class VolumeLoader:
                 if seg_data is not None:
                     seg_data = seg_data[z_min:z_max, y_min:y_max, x_min:x_max]
 
+            if seg_data is not None:
+                # Copies the crop: a view would keep the whole float volume in RAM
+                seg_data = seg_data.astype(np.uint8)
+
             # Robust 99th-percentile scaling
             p99 = float(np.percentile(t1_data, 99))
             if p99 > 0:

@@ -1,7 +1,9 @@
 import os
+import time
 
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
+import psutil
 import torch
 import torch.nn as nn
 
@@ -10,7 +12,7 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from spirec.configs.config import Config
-from spirec.core.utils import InferenceProfiler, MemoryTelemetry, logger
+from spirec.core.utils import MemoryTelemetry, set_global_seeds
 from spirec.models.losses import CompositeLoss
 
 
@@ -53,15 +55,11 @@ class Trainer:
 
         os.makedirs(config.data.results_dir, exist_ok=True)
         self.telemetry = MemoryTelemetry(
-            os.path.join(config.data.results_dir, "train_telemetry.csv")
-        )
-        self.profiler = InferenceProfiler(
-            config.model.name, config.data.results_dir
+            os.path.join(config.data.results_dir, f"telemetry_{config.model.name}.csv")
         )
 
         self.best_val_loss = float("inf")
-        self.checkpoint_dir = config.data.weights_dir
-        os.makedirs(self.checkpoint_dir, exist_ok=True)
+        os.makedirs(config.data.weights_dir, exist_ok=True)
 
     def train_epoch(self, epoch: int) -> Dict[str, float]:
         self.model.train()
@@ -197,54 +195,113 @@ class Trainer:
         self.telemetry.log("VAL_EPOCH", epoch)
         return eval_metrics
 
-    def save_if_best(self, epoch: int, val_loss: float) -> bool:
-        """Writes the best-model checkpoint if val_loss improves on earlier epochs."""
-        if not val_loss < self.best_val_loss:
-            return False
+    @staticmethod
+    def checkpoint_path(config: Config, kind: str) -> str:
+        """Path of the 'best' or 'last' checkpoint of a model."""
+        return os.path.join(
+            config.data.weights_dir, f"{config.model.name}_{kind}.pt"
+        )
 
-        self.best_val_loss = val_loss
-        best_path = os.path.join(
-            self.checkpoint_dir, f"{self.cfg.model.name}_best.pt"
+    def _raw_model(self) -> nn.Module:
+        return getattr(self.model, "module", self.model)  # DataParallel
+
+    def _save(self, kind: str, state: dict) -> None:
+        """Writes a checkpoint in one step, so a crash cannot leave half a file."""
+        path = self.checkpoint_path(self.cfg, kind)
+        torch.save(state, path + ".tmp")
+        os.replace(path + ".tmp", path)
+
+    def _resume(self, fingerprint: Optional[str]) -> List[dict]:
+        """Restores the last finished epoch and returns the epoch history."""
+        path = self.checkpoint_path(self.cfg, "last")
+        if fingerprint is None or not os.path.exists(path):
+            return []
+        state = torch.load(path, map_location=self.device)
+        if state.get("fingerprint") != fingerprint:
+            print("Old checkpoint has other settings or code, starting fresh")
+            return []
+        self._raw_model().load_state_dict(state["model_state_dict"])
+        self.optimizer.load_state_dict(state["optimizer_state_dict"])
+        self.scaler.load_state_dict(state["scaler_state_dict"])
+        self.best_val_loss = state["best_val_loss"]
+        # Without this, a restarted process would draw the first samples again
+        set_global_seeds(self.cfg.seed + state["epoch"])
+        torch.backends.cudnn.benchmark = False
+        print(f"Resuming after epoch {state['epoch']}", flush=True)
+        return state["history"]
+
+    def load_best(self) -> dict:
+        """Loads the best epoch into the model and returns its checkpoint."""
+        state = torch.load(
+            self.checkpoint_path(self.cfg, "best"), map_location=self.device
         )
-        # To save weights cleanly when using DataParallel:
-        state_dict_model = (
-            self.model.module.state_dict()
-            if hasattr(self.model, "module")
-            else self.model.state_dict()
-        )
-        torch.save(
-            {
+        self._raw_model().load_state_dict(state["model_state_dict"])
+        return state
+
+    def fit(
+        self, num_epochs: int, fingerprint: Optional[str] = None
+    ) -> List[dict]:
+        """
+        Trains up to num_epochs, saving the best and the last epoch as it goes.
+
+        Args:
+            num_epochs: Total epochs, including any already finished.
+            fingerprint: Identifies the run. If the last checkpoint carries the
+                same one, training continues from it.
+        Returns:
+            One record per epoch.
+        """
+        parent = os.getppid()
+        history = self._resume(fingerprint)
+        for epoch in range(len(history) + 1, num_epochs + 1):
+            if fingerprint is not None and os.getppid() != parent:
+                raise SystemExit("The notebook is gone, stopping")
+
+            t_start = time.perf_counter()
+            train_loss = self.train_epoch(epoch)["total_loss"]
+            seconds = time.perf_counter() - t_start
+            val_loss = self.evaluate(epoch).get("total_loss", train_loss)
+
+            vram_gb = 0.0
+            if self.device.type == "cuda":
+                vram_gb = torch.cuda.max_memory_allocated(self.device) / 1024**3
+            ram_gb = psutil.virtual_memory().used / 1024**3
+            history.append(
+                {
+                    "epoch": epoch,
+                    "seconds": seconds,
+                    "train_loss": train_loss,
+                    "val_loss": val_loss,
+                    "gpu_vram_gb": vram_gb,
+                    "host_ram_gb": ram_gb,
+                }
+            )
+            state = {
                 "epoch": epoch,
-                "model_state_dict": state_dict_model,
-                "optimizer_state_dict": self.optimizer.state_dict(),
+                "model_state_dict": self._raw_model().state_dict(),
                 "config": self.cfg.to_dict(),
                 "val_loss": val_loss,
-            },
-            best_path,
-        )
-        logger.info(
-            f"[*] Checkpoint saved (Epoch {epoch:03d} Best Loss: {val_loss:.5f}) -> {best_path}"
-        )
-        return True
-
-    def fit(self, num_epochs: int) -> None:
-        logger.info(
-            f"Starting training run: {self.cfg.model.name} for {num_epochs} epochs."
-        )
-
-        for epoch in range(1, num_epochs + 1):
-            train_metrics = self.train_epoch(epoch)
-            val_metrics = self.evaluate(epoch)
-
-            val_loss = val_metrics.get(
-                "total_loss", train_metrics.get("total_loss", 0.0)
+                "fingerprint": fingerprint,
+            }
+            is_best = val_loss < self.best_val_loss
+            if is_best:
+                self.best_val_loss = val_loss
+                self._save("best", state)
+            self._save(
+                "last",
+                {
+                    **state,
+                    "optimizer_state_dict": self.optimizer.state_dict(),
+                    "scaler_state_dict": self.scaler.state_dict(),
+                    "best_val_loss": self.best_val_loss,
+                    "history": history,
+                },
             )
-            self.save_if_best(epoch, val_loss)
-
-            metrics_summary = " | ".join(
-                [f"Train Loss: {train_metrics.get('total_loss', 0.0):.4f}"]
-                + [f"Val {k}: {v:.4f}" for k, v in val_metrics.items()]
+            print(
+                f"Ep {epoch:02d}/{num_epochs:02d} | Time: {seconds:.1f}s | "
+                f"Loss: {train_loss:.4f} | Val: {val_loss:.4f}"
+                f"{' *' if is_best else ''} | VRAM: {vram_gb:.2f} GB | "
+                f"Host RAM: {ram_gb:.1f} GB",
+                flush=True,
             )
-            logger.info(
-                f"Epoch {epoch:03d}/{num_epochs:03d} -> {metrics_summary}"
-            )
+        return history

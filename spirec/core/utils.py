@@ -151,7 +151,7 @@ def parse_execution_telemetry(
     results_dir: str, fallback_epoch_sec: Optional[Dict[str, float]] = None
 ) -> pd.DataFrame:
     """
-    Parses saved telemetry_gpu*.csv and inference_performance.csv to reconstruct
+    Parses saved telemetry_*.csv and inference_performance.csv to reconstruct
     execution profiles without hardcoding.
     """
     perf_csv = os.path.join(results_dir, "inference_performance.csv")
@@ -161,7 +161,7 @@ def parse_execution_telemetry(
     if os.path.exists(summary_csv):
         return pd.read_csv(summary_csv)
 
-    telem_files = glob(os.path.join(results_dir, "telemetry_gpu*.csv"))
+    telem_files = glob(os.path.join(results_dir, "telemetry_*.csv"))
     if not telem_files:
         telem_files = glob(os.path.join(results_dir, "train_telemetry.csv"))
 

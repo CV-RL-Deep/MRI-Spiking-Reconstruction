@@ -5,13 +5,10 @@ import random
 import sys
 
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict
 
-import numpy as np
 import pandas as pd
 import torch
-
-from torch.utils.data import DataLoader
 
 # Force parent directory (repository root) into Python module search path
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -19,18 +16,10 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from spirec.configs.config import Config, CFG
-from spirec.core.utils import PipelineTimer, logger, set_global_seeds
-from spirec.data.cache import ActiveLoader, StaticLoader
-from spirec.data.dataset import (
-    AutoregressiveSliceDataset,
-    SequentialValidationDataset,
-    collate_autoregressive,
-)
+from spirec.core.utils import logger, set_global_seeds
 from spirec.data.files import find_t1_files, get_brats_subjects
 from spirec.evaluation.frechet import FrechetEvaluator
-from spirec.evaluation.metrics import calculate_step_metrics
-from spirec.inference.rollout import VolumeReconstructor
-from spirec.models import ModelBuilder
+from spirec.training.runner import run_experiments
 from spirec.training.trainer import Trainer
 
 
@@ -106,106 +95,33 @@ def run_ablation_pipeline(args):
     eval_files = val_ixi[:n_eval]
     logger.info(f"Locked {len(eval_files)} validation volumes for comparative rollouts.")
 
-    # 3. Setup Persistent Static Validation Pool
-    val_loader_mem = StaticLoader(CFG, val_ixi[:15], val_brats[:15])
-    val_dataset = SequentialValidationDataset(val_loader_mem, CFG, slices_per_vol=10)
-    val_dataloader = DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        collate_fn=lambda b: collate_autoregressive(b, target_spatial_size=CFG.data.padded_size),
+    # 3. Train and roll out every variant, one process per GPU
+    CFG.train.epochs = args.epochs
+    CFG.train.batch_size = args.batch_size
+    CFG.seed = args.seed
+    experiments = configure_ablation_matrix(CFG)
+    if args.force_retrain:
+        for config in experiments.values():
+            for kind in ("best", "last"):
+                Path(Trainer.checkpoint_path(config, kind)).unlink(missing_ok=True)
+        for path in Path(CFG.data.results_dir).glob("done_*.json"):
+            path.unlink()
+
+    finished = run_experiments(
+        experiments,
+        train_ixi,
+        train_brats,
+        val_ixi[:15],
+        val_brats[:15],
+        eval_files,
+        samples_per_epoch=args.samples_per_epoch,
+        rollout_span=args.rollout_span,
     )
 
-    # 4. Generate Configurations
-    experiments = configure_ablation_matrix(CFG)
-    all_rollout_metrics = []
-
-    # 5. Execute Training and Longitudinal Rollouts
-    for ab_name, config in experiments.items():
-        logger.info(f"\n{'=' * 60}\n   RUNNING EXPERIMENTAL PHASE: {ab_name.upper()}\n{'=' * 60}")
-        weights_path = os.path.join(config.data.weights_dir, f"{config.model.name}_best.pt")
-
-        # Train Active Manager
-        with ActiveLoader(config, train_ixi, train_brats) as train_loader_mem:
-            model = ModelBuilder.build(config).to(device)
-
-            if os.path.exists(weights_path) and not args.force_retrain:
-                logger.info(f"Loading existing checkpoint: {weights_path}")
-                checkpoint = torch.load(weights_path, map_location=device)
-                model.load_state_dict(checkpoint["model_state_dict"])
-            else:
-                logger.info(f"Training {ab_name} from scratch for {args.epochs} epochs...")
-                train_dataset = AutoregressiveSliceDataset(
-                    train_loader_mem, config, samples_per_epoch=args.samples_per_epoch
-                )
-                train_dataloader = DataLoader(
-                    train_dataset,
-                    batch_size=args.batch_size,
-                    shuffle=True,
-                    collate_fn=lambda b: collate_autoregressive(b, target_spatial_size=config.data.padded_size),
-                )
-
-                trainer = Trainer(config, model, train_dataloader, val_dataloader, device=device)
-                with PipelineTimer(f"Training [{ab_name}]"):
-                    trainer.fit(num_epochs=args.epochs)
-
-                # Reload best weights
-                if os.path.exists(weights_path):
-                    checkpoint = torch.load(weights_path, map_location=device)
-                    model.load_state_dict(checkpoint["model_state_dict"])
-
-            # 6. Longitudinal Autoregressive Rollouts
-            logger.info(f"Executing {args.rollout_span * 2}-step unconstrained rollouts for {ab_name}...")
-            reconstructor = VolumeReconstructor(model, config, device=device)
-
-            for vol_path in eval_files:
-                vol_id = os.path.basename(vol_path).replace(".nii.gz", "").replace(".nii", "")
-                vol_obj = next((v for v in val_loader_mem.pool.get("ixi", []) if v.path == vol_path), None)
-
-                if vol_obj is None:
-                    continue
-
-                volume = vol_obj.t1
-                center = volume.shape[0] // 2
-                start_z = max(0, center - args.rollout_span)
-                end_z = min(volume.shape[0], center + args.rollout_span)
-
-                if (end_z - start_z) < args.rollout_span:
-                    continue
-
-                # Execute forward unconstrained autoregression
-                recon_vol = reconstructor.autoregressive_restore(
-                    volume=volume,
-                    start_idx=start_z,
-                    end_idx=end_z,
-                    direction="forward",
-                    mask_volume=None,
-                    disable_pbar=True,
-                )
-
-                # Compute step-wise spatial degradation metrics
-                metrics = calculate_step_metrics(
-                    gt_vol=volume,
-                    pred_vol=recon_vol,
-                    start_idx=start_z,
-                    end_idx=end_z,
-                    direction="forward",
-                    ablation_name=ab_name,
-                    vol_id=vol_id,
-                )
-                all_rollout_metrics.extend(metrics)
-
-                # Save raw volumes for Fréchet and visual inspection
-                os.makedirs(config.data.results_dir, exist_ok=True)
-                np.save(os.path.join(config.data.results_dir, f"{ab_name}_{vol_id}.npy"), recon_vol)
-                np.save(os.path.join(config.data.results_dir, f"gt_{vol_id}.npy"), volume)
-
-    # 7. Aggregate Rollout Degradation Metrics
-    if all_rollout_metrics:
-        df_metrics = pd.DataFrame(all_rollout_metrics)
+    # 4. Summarise Rollout Degradation Metrics
+    if finished:
         metrics_csv = os.path.join(CFG.data.results_dir, "ablation_metrics.csv")
-        df_metrics.to_csv(metrics_csv, index=False)
-        logger.info(f"Saved step-wise metrics to: {metrics_csv}")
+        df_metrics = pd.read_csv(metrics_csv)
 
         # Print Macro Summary at k = max(k)
         max_k = df_metrics["Rollout_Step_k"].max()
@@ -217,23 +133,25 @@ def run_ablation_pipeline(args):
         )
         logger.info(f"\nMacro Degradation at Step k={max_k}:\n{summary.to_string(index=False)}")
 
-    # 8. Compute 3D Structural Realism (3D-FID) and Sequential Continuity (FVD)
+    # 5. Compute 3D Structural Realism (3D-FID) and Sequential Continuity (FVD)
     logger.info("\nEvaluating Fréchet Inception Distance (3D-FID) and Fréchet Video Distance (FVD)...")
     evaluator_frechet = FrechetEvaluator(CFG, device=device)
-    df_frechet = evaluator_frechet.evaluate(list(experiments.keys()))
+    df_frechet = evaluator_frechet.evaluate(finished)
     if not df_frechet.empty:
         logger.info(f"\nFréchet Metrics Summary:\n{df_frechet.to_string(index=False)}")
 
     logger.info("\n==================================================")
     logger.info("   ABLATION PIPELINE EXECUTION COMPLETE")
     logger.info("==================================================")
+    if len(finished) < len(experiments):
+        sys.exit("Some models did not finish. Run the same command to resume.")
 
 
 def parse_args():
     import argparse
 
     parser = argparse.ArgumentParser(description="Spiking & Continuous 2.5D MRI Reconstruction Pipeline")
-    parser.add_argument("--epochs", type=int, default=60, help="Number of training epochs per variant")
+    parser.add_argument("--epochs", type=int, default=60, help="Number of training epochs per variant. Rerun the same command to resume")
     parser.add_argument("--batch_size", type=int, default=16, help="Training batch size")
     parser.add_argument("--samples_per_epoch", type=int, default=3000, help="Samples drawn per epoch")
     parser.add_argument("--num_eval_vols", type=int, default=10, help="Number of test volumes for rollout")
