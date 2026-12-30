@@ -50,7 +50,9 @@ class DataConfig:
 
     data_root_ixi: str = ENV.path_ixi
     data_root_brats: str = ENV.path_brats
-    ixi_sampling_weight: float = 0.8  # Ratio of IXI to BraTS instances
+    # Share of training slices taken from IXI, the rest come from BraTS. At 1.0
+    # BraTS only provides tumor shapes for the voids, and is not validated on.
+    ixi_sampling_weight: float = 1.0
     native_patch_size: Tuple[int, int] = (113, 137)
     padded_size: Tuple[int, int] = (160, 160)
     neighborhood: int = 3  # Context window size N

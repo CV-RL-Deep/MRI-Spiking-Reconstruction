@@ -109,7 +109,9 @@ def run_worker(job_path: str) -> None:
 
     set_global_seeds(config.seed)
     torch.backends.cudnn.benchmark = False
-    val_pool = StaticLoader(config, job["val_ixi"], job["val_brats"])
+    # Validate on the same domain as the training slices
+    val_brats = job["val_brats"] if config.data.ixi_sampling_weight < 1 else []
+    val_pool = StaticLoader(config, job["val_ixi"], val_brats)
 
     def make_loader(dataset, shuffle: bool) -> DataLoader:
         return DataLoader(
