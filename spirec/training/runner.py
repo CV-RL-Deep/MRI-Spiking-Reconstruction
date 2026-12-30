@@ -6,7 +6,6 @@ to disk after each epoch, so a process that dies (out of memory, CUDA fault) is
 restarted from its last finished epoch and never takes the notebook with it.
 """
 
-import argparse
 import copy
 import dataclasses
 import faulthandler
@@ -45,6 +44,14 @@ from spirec.training.trainer import Trainer
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 MAX_RESTARTS = 3  # Consecutive crashes allowed without a new finished epoch
+
+# Workers search for modules in the same order as this process. PYTHONPATH can't
+# do that: it puts site-packages before the standard library, and an outdated
+# backport there (Kaggle ships one of pathlib) then breaks every import.
+WORKER_CODE = (
+    "import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
+    "from spirec.training.runner import run_worker; run_worker(sys.argv[2])"
+)
 
 
 def _write_atomic(path: str, text: str) -> None:
@@ -245,9 +252,6 @@ def _supervise(
     env.setdefault(
         "OMP_NUM_THREADS", str(max(1, (os.cpu_count() or 1) // n_workers))
     )
-    env["PYTHONPATH"] = os.pathsep.join(
-        filter(None, [str(PACKAGE_ROOT.parent), env.get("PYTHONPATH")])
-    )
     if gpu is not None:
         # Respect an existing restriction, such as one set by a cluster scheduler
         visible = env.get("CUDA_VISIBLE_DEVICES")
@@ -262,7 +266,13 @@ def _supervise(
             os.stat(last_ckpt).st_mtime_ns if os.path.exists(last_ckpt) else 0
         )
         proc = subprocess.Popen(
-            [sys.executable, "-m", "spirec.training.runner", paths["job"]],
+            [
+                sys.executable,
+                "-c",
+                WORKER_CODE,
+                json.dumps(sys.path),
+                paths["job"],
+            ],
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -389,9 +399,3 @@ def run_experiments(
     if failed:
         print(f"[!] NOT FINISHED: {failed}. Run again to resume.", flush=True)
     return finished
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("job", help="Job file written by run_experiments")
-    run_worker(parser.parse_args().job)

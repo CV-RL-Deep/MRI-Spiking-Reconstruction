@@ -2,6 +2,7 @@ import dataclasses
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -97,6 +98,24 @@ def test_broken_model_does_not_stop_the_others(experiment, monkeypatch, capfd):
     out = capfd.readouterr().out
     assert "Traceback" in out
     assert "NOT FINISHED: ['broken']" in out
+
+
+def test_outdated_backport_next_to_the_package(experiment, monkeypatch):
+    """Kaggle has a broken pathlib.py in the folder spirec is installed in."""
+    config, data = experiment
+    site = os.path.abspath("site-packages")
+    os.mkdir(site)
+    os.symlink(runner.PACKAGE_ROOT, os.path.join(site, "spirec"))
+    with open(os.path.join(site, "pathlib.py"), "w") as stream:
+        stream.write("from collections import Sequence")
+    monkeypatch.setattr(sys, "path", [*sys.path, site])
+    monkeypatch.setattr(
+        runner, "PACKAGE_ROOT", type(runner.PACKAGE_ROOT)(site, "spirec")
+    )
+    monkeypatch.setattr(runner.time, "sleep", lambda _: None)
+    config.train.epochs = 1
+
+    assert runner.run_experiments({"model": config}, **data) == ["model"]
 
 
 def test_signal_names():
