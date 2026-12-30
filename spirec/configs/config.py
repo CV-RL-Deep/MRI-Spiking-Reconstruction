@@ -96,6 +96,9 @@ class TrainingConfig:
     learning_rate: float = 3.14159e-4
     weight_decay: float = 1e-4
     use_amp: bool = True  # Automatic Mixed Precision
+    # Training batches used after each epoch to recompute BatchNorm averages
+    # for inference. 0 keeps the moving averages from training.
+    bn_calibration_batches: int = 20
 
     # Loss coefficients
     lambda_spatial: float = 1.0

@@ -1,6 +1,7 @@
 import os
 import time
 
+from itertools import islice
 from typing import Dict, List, Optional
 
 import psutil
@@ -140,6 +141,42 @@ class Trainer:
         return epoch_metrics
 
     @torch.no_grad()
+    def recalibrate_batchnorm(self) -> None:
+        """
+        Recomputes BatchNorm averages with the current weights.
+
+        The moving averages mix statistics of many past weights. In the spiking
+        models a small mismatch changes which neurons fire, so the validation
+        loss and rollouts jump while the training loss is steady. The weights,
+        and the statistics used during training, are not affected.
+        """
+        n_batches = self.cfg.train.bn_calibration_batches
+        norms = [
+            m for m in self.model.modules() if isinstance(m, nn.BatchNorm2d)
+        ]
+        if n_batches <= 0 or not norms:
+            return
+
+        momenta = [m.momentum for m in norms]
+        for m in norms:
+            m.reset_running_stats()
+            m.momentum = None  # Plain average over the calibration batches
+        self.model.train()
+        for batch in islice(self.train_loader, n_batches):
+            ctx_stack = batch["ctx_stack"].to(self.device, non_blocking=True)
+            if self.cfg.model.architecture == "baseline_unet":
+                brain_mask = batch["brain_mask"].to(
+                    self.device, non_blocking=True
+                )
+                ctx_stack = torch.cat([ctx_stack, brain_mask], dim=1)
+            with autocast(
+                enabled=self.cfg.train.use_amp and self.device.type == "cuda"
+            ):
+                self.model(ctx_stack)
+        for m, momentum in zip(norms, momenta):
+            m.momentum = momentum
+
+    @torch.no_grad()
     def evaluate(self, epoch: int) -> Dict[str, float]:
         if not self.val_loader or len(self.val_loader) == 0:
             return {}
@@ -260,6 +297,7 @@ class Trainer:
             t_start = time.perf_counter()
             train_loss = self.train_epoch(epoch)["total_loss"]
             seconds = time.perf_counter() - t_start
+            self.recalibrate_batchnorm()
             val_loss = self.evaluate(epoch).get("total_loss", train_loss)
 
             vram_gb = 0.0
