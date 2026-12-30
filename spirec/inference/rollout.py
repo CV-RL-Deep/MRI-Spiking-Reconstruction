@@ -1,5 +1,5 @@
 from collections import deque
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 import torch
@@ -9,7 +9,6 @@ from tqdm import tqdm
 
 from spirec.configs.config import Config
 from spirec.core.geometry import GeometryOps
-from spirec.core.utils import logger
 
 
 class VolumeReconstructor:
@@ -31,57 +30,40 @@ class VolumeReconstructor:
         self.model = model.to(self.device)
         self.model.eval()
 
-    @torch.no_grad()
-    def _predict_single_slice(
-        self,
-        ctx_stack_np: np.ndarray,
-        target_shape: tuple,
-        brain_mask_slice: Optional[np.ndarray] = None,
-    ) -> np.ndarray:
-        """
-        Executes single slice inference with aspect-ratio-preserving letterboxing.
-
-        Args:
-            ctx_stack_np: (N, H_orig, W_orig) NumPy array.
-            target_shape: (H_orig, W_orig).
-        """
-        # Convert to tensor: (1, N, H, W)
-        ctx_tensor = torch.from_numpy(ctx_stack_np).unsqueeze(0).to(self.device)
-
-        # Aspect-ratio preserving padding to uniform model input size (160, 160)
-        ctx_pad, scale, pads = GeometryOps.resize_and_pad(
-            ctx_tensor, self.cfg.data.padded_size, mode="bicubic"
+    def _to_model_grid(
+        self, slice_np: np.ndarray, mode: str = "bicubic"
+    ) -> Tuple[torch.Tensor, float, torch.Tensor]:
+        """Letterboxes a native (H, W) slice to a (1, 1, H_pad, W_pad) tensor."""
+        tensor = torch.from_numpy(slice_np)[None, None].to(self.device)
+        return GeometryOps.resize_and_pad(
+            tensor, self.cfg.data.padded_size, mode=mode
         )
 
-        if self.cfg.model.architecture == "baseline_unet":
-            if brain_mask_slice is not None:
-                bm_t = (
-                    torch.from_numpy(brain_mask_slice)
-                    .unsqueeze(0)
-                    .unsqueeze(0)
-                    .to(self.device)
-                )
-            else:
-                bm_t = (ctx_tensor[:, -1:, :, :] > 0.01).float()
-            bm_pad, _, _ = GeometryOps.resize_and_pad(
-                bm_t, self.cfg.data.padded_size, mode="nearest"
-            )
+    @torch.no_grad()
+    def _predict_padded(
+        self, ctx_pad: torch.Tensor, brain_mask_slice: np.ndarray
+    ) -> torch.Tensor:
+        """
+        Executes single slice inference on the model grid.
+
+        Args:
+            ctx_pad: (1, N, H_pad, W_pad) letterboxed context.
+            brain_mask_slice: (H_orig, W_orig) target mask, used by the
+                masked baseline only.
+        Returns:
+            (1, 1, H_pad, W_pad) prediction clamped to [0.0, 1.0].
+        """
+        arch = self.cfg.model.architecture
+        if arch == "baseline_unet":
+            bm_pad, _, _ = self._to_model_grid(brain_mask_slice, mode="nearest")
             ctx_pad = torch.cat([ctx_pad, bm_pad], dim=1)
 
-        # Forward execution
-        if self.cfg.model.architecture in (
-            "spike_unet",
-            "spike_alif_unet",
-        ) or self.cfg.model.architecture.startswith("spike_"):
+        if arch.startswith("spike_"):
             pred_pad, _ = self.model(ctx_pad)
         else:
             pred_pad = self.model(ctx_pad)
 
-        # Invert letterboxing back to native geometry
-        pred_restored = GeometryOps.inverse_resize_pad(
-            pred_pad, target_shape, scale, pads, mode="bicubic"
-        )
-        return torch.clamp(pred_restored, 0.0, 1.0).squeeze().cpu().numpy()
+        return torch.clamp(pred_pad, 0.0, 1.0)
 
     def autoregressive_restore(
         self,
@@ -95,6 +77,10 @@ class VolumeReconstructor:
         """
         Synthesizes a contiguous 3D longitudinal sequence via sequential autoregression.
 
+        Generated slices are fed back on the model grid (padded_size). Each one is
+        resampled to native resolution once, for the returned volume only, so
+        interpolation error does not accumulate over the rollout.
+
         Args:
             volume:      (Z, H, W) input volume in [0.0, 1.0].
             start_idx:   Starting slice index.
@@ -104,24 +90,29 @@ class VolumeReconstructor:
         """
         recon_vol = volume.copy()
         n_ctx = self.cfg.data.neighborhood
-        total_slices = volume.shape[0]
         h_orig, w_orig = volume.shape[1], volume.shape[2]
 
         if direction == "forward":
             iter_range = list(range(start_idx, end_idx))
-            initial_context = [
-                volume[i] for i in range(start_idx - n_ctx, start_idx)
-            ]
-            recon_vol[:start_idx] = volume[:start_idx]
+            ctx_indices = list(range(start_idx - n_ctx, start_idx))
         else:
             iter_range = list(range(end_idx - 1, start_idx - 1, -1))
-            initial_context = [
-                volume[i] for i in range(end_idx, end_idx + n_ctx)
-            ]
-            initial_context.reverse()
-            recon_vol[end_idx:] = volume[end_idx:]
+            ctx_indices = list(range(end_idx + n_ctx - 1, end_idx - 1, -1))
 
-        buffer = deque(initial_context, maxlen=n_ctx)
+        # Letterbox geometry is shared by every slice of the volume
+        _, scale, pads = self._to_model_grid(volume[0])
+        inside, _, _ = self._to_model_grid(
+            np.ones((h_orig, w_orig), dtype=np.float32), mode="nearest"
+        )
+
+        def real_context(z: int) -> torch.Tensor:
+            """Real slice on the model grid, with its pathology void zeroed."""
+            slice_np = volume[z]
+            if mask_volume is not None:
+                slice_np = slice_np * (mask_volume[z] <= 0).astype(np.float32)
+            return self._to_model_grid(slice_np)[0]
+
+        buffer = deque((real_context(z) for z in ctx_indices), maxlen=n_ctx)
 
         pbar = tqdm(
             iter_range,
@@ -131,39 +122,29 @@ class VolumeReconstructor:
         )
 
         for z in pbar:
-            # Context stack: shape (N, H, W)
-            ctx_stack = np.stack(list(buffer), axis=0)
-
-            # Inpainting mode: zero out context within the target pathology mask
-            if mask_volume is not None:
-                ctx_indices = (
-                    [z - n_ctx + k for k in range(n_ctx)]
-                    if direction == "forward"
-                    else [z + n_ctx - k for k in range(n_ctx)]
-                )
-                for buf_idx, slice_idx in enumerate(ctx_indices):
-                    if 0 <= slice_idx < total_slices:
-                        void_mask = (mask_volume[slice_idx] > 0).astype(
-                            np.float32
-                        )
-                        ctx_stack[buf_idx] *= 1.0 - void_mask
-
             bm_slice = (volume[z] > 0.01).astype(np.float32)
-            pred_slice = self._predict_single_slice(
-                ctx_stack, (h_orig, w_orig), bm_slice
+            pred_pad = self._predict_padded(
+                torch.cat(list(buffer), dim=1), bm_slice
+            )
+            pred_slice = GeometryOps.inverse_resize_pad(
+                pred_pad, (h_orig, w_orig), scale, pads, mode="bicubic"
+            )
+            pred_slice = (
+                torch.clamp(pred_slice, 0.0, 1.0).squeeze().cpu().numpy()
             )
 
-            # Teacher Forcing: blend prediction strictly into pathological void if provided
             if mask_volume is not None:
+                # Teacher Forcing: blend prediction strictly into pathological void.
+                # Voids are zeroed in the context, so no prediction is fed back.
                 void_target = (mask_volume[z] > 0).astype(np.float32)
-                final_slice = (pred_slice * void_target) + (
+                recon_vol[z] = (pred_slice * void_target) + (
                     volume[z] * (1.0 - void_target)
                 )
+                buffer.append(real_context(z))
             else:
-                # Pure Autoregression (Drift exposure mode)
-                final_slice = pred_slice
-
-            recon_vol[z] = final_slice
-            buffer.append(final_slice)
+                # Pure Autoregression (Drift exposure mode). Letterbox borders are
+                # reset to zero, as in training.
+                recon_vol[z] = pred_slice
+                buffer.append(pred_pad * inside)
 
         return recon_vol
