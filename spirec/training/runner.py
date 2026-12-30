@@ -91,7 +91,10 @@ def _read_done(path: str, fingerprint: str) -> Optional[dict]:
 
 
 def run_worker(job_path: str) -> None:
-    faulthandler.enable()  # Python traceback on a segmentation fault
+    # After a native crash, log the C++ stack too: it names the failing function.
+    # PyTorch's handler goes first, because faulthandler passes the signal on to it.
+    torch._C._set_print_stack_traces_on_fatal_signal(True)
+    faulthandler.enable()
     try:
         # If memory runs out, Linux should stop this process, not the notebook
         with open("/proc/self/oom_score_adj", "w") as stream:

@@ -48,7 +48,7 @@ def experiment(tmp_path, monkeypatch):
     )
 
 
-def kill_worker_after_epoch(log_path, epoch):
+def kill_worker_after_epoch(log_path, epoch, signal_name="KILL"):
     def watch():
         while True:
             time.sleep(0.01)
@@ -56,7 +56,9 @@ def kill_worker_after_epoch(log_path, epoch):
                 continue
             with open(log_path) as stream:
                 if f"Ep {epoch:02d}/" in stream.read():
-                    subprocess.run(["pkill", "-KILL", "-f", "job_killed.json"])
+                    subprocess.run(
+                        ["pkill", f"-{signal_name}", "-f", "job_killed.json"]
+                    )
                     return
 
     threading.Thread(target=watch, daemon=True).start()
@@ -85,6 +87,18 @@ def test_killed_model_resumes_and_others_survive(experiment, capfd):
     # A second call has nothing left to do
     assert runner.run_experiments(models, **data) == ["killed", "other"]
     assert capfd.readouterr().out.count("Already finished") == 2
+
+
+def test_native_crash_logs_both_stacks_and_resumes(experiment):
+    config, data = experiment
+    log_path = os.path.join(config.data.results_dir, "log_killed.txt")
+    kill_worker_after_epoch(log_path, 2, "SEGV")
+
+    assert runner.run_experiments({"killed": config}, **data) == ["killed"]
+    log = open(log_path).read()
+    assert "Fatal Python error: Segmentation fault" in log
+    assert "FatalSignalHandler" in log  # C++ stack from PyTorch
+    assert "Resuming after epoch" in log
 
 
 def test_broken_model_does_not_stop_the_others(experiment, monkeypatch, capfd):
