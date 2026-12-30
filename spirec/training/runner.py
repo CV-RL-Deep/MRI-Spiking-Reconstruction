@@ -240,6 +240,11 @@ def _supervise(
     _write_atomic(paths["job"], json.dumps(job))
 
     env = dict(os.environ, PYTHONUNBUFFERED="1")
+    # Processes that each use every CPU core slow each other down badly
+    n_workers = max(1, torch.cuda.device_count())
+    env.setdefault(
+        "OMP_NUM_THREADS", str(max(1, (os.cpu_count() or 1) // n_workers))
+    )
     env["PYTHONPATH"] = os.pathsep.join(
         filter(None, [str(PACKAGE_ROOT.parent), env.get("PYTHONPATH")])
     )
