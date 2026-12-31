@@ -9,6 +9,7 @@ restarted from its last finished epoch and never takes the notebook with it.
 import copy
 import dataclasses
 import faulthandler
+import glob
 import hashlib
 import json
 import os
@@ -20,7 +21,7 @@ import threading
 import time
 
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -44,13 +45,15 @@ from spirec.training.trainer import Trainer
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
 MAX_RESTARTS = 3  # Consecutive crashes allowed without a new finished epoch
+OUT_OF_TIME = 75  # Exit code of a worker that stopped to fit the session
 
 # Workers search for modules in the same order as this process. PYTHONPATH can't
 # do that: it puts site-packages before the standard library, and an outdated
 # backport there (Kaggle ships one of pathlib) then breaks every import.
 WORKER_CODE = (
     "import json, sys; sys.path[:] = json.loads(sys.argv[1]); "
-    "from spirec.training.runner import run_worker; run_worker(sys.argv[2])"
+    "from importlib import import_module; "
+    "import_module(sys.argv[3]).run_worker(sys.argv[2])"
 )
 
 
@@ -90,7 +93,8 @@ def _read_done(path: str, fingerprint: str) -> Optional[dict]:
 # --------------------------------------------------------------------------
 
 
-def run_worker(job_path: str) -> None:
+def protect_worker() -> None:
+    """Makes a native crash readable in the log and spares the notebook."""
     # After a native crash, log the C++ stack too: it names the failing function.
     # PyTorch's handler goes first, because faulthandler passes the signal on to it.
     torch._C._set_print_stack_traces_on_fatal_signal(True)
@@ -102,6 +106,9 @@ def run_worker(job_path: str) -> None:
     except OSError:
         pass
 
+
+def run_worker(job_path: str) -> None:
+    protect_worker()
     with open(job_path) as stream:
         job = json.load(stream)
     fingerprint = _fingerprint(job)
@@ -240,13 +247,24 @@ def _describe_exit(code: int) -> str:
     return f"{name}: {hint}"
 
 
-def _supervise(
-    name: str, job: dict, config: Config, gpu: Optional[int], active: dict
+def supervise(
+    name: str,
+    job: dict,
+    config: Config,
+    gpu: Optional[int],
+    active: dict,
+    is_done: Callable[[], bool],
+    worker: str = "spirec.training.runner",
 ) -> bool:
-    """Runs one model to completion, restarting its process after a crash."""
+    """
+    Runs one model to completion, restarting its process after a crash.
+
+    worker names the module whose run_worker(job_path) does the work. If it exits
+    with OUT_OF_TIME, no further model is started.
+    """
     paths = _paths(config.data.results_dir, name)
     tag = f"[{'CPU' if gpu is None else f'GPU {gpu}'} | {name}]"
-    if _read_done(paths["done"], _fingerprint(job)):
+    if is_done():
         print(f"{tag} Already finished with these settings, skipped", flush=True)
         return True
     _write_atomic(paths["job"], json.dumps(job))
@@ -264,12 +282,17 @@ def _supervise(
             visible.split(",")[gpu].strip() if visible else str(gpu)
         )
 
-    last_ckpt = Trainer.checkpoint_path(config, "last")
+    def last_progress() -> int:
+        """Time of the last finished epoch."""
+        pattern = os.path.join(
+            glob.escape(config.data.weights_dir),
+            f"{glob.escape(name)}_*last.pt",
+        )
+        return max((os.stat(p).st_mtime_ns for p in glob.glob(pattern)), default=0)
+
     crashes = 0
     while True:
-        progress = (
-            os.stat(last_ckpt).st_mtime_ns if os.path.exists(last_ckpt) else 0
-        )
+        progress = last_progress()
         proc = subprocess.Popen(
             [
                 sys.executable,
@@ -277,6 +300,7 @@ def _supervise(
                 WORKER_CODE,
                 json.dumps(sys.path),
                 paths["job"],
+                worker,
             ],
             env=env,
             stdout=subprocess.PIPE,
@@ -293,14 +317,13 @@ def _supervise(
         code = proc.wait()
         if code == 0:
             return True
+        if code == OUT_OF_TIME:
+            active["out_of_time"] = True
+            return False
         if active.get("stopping"):
             return False
 
-        advanced = (
-            os.path.exists(last_ckpt)
-            and os.stat(last_ckpt).st_mtime_ns != progress
-        )
-        crashes = 1 if advanced else crashes + 1
+        crashes = 1 if last_progress() != progress else crashes + 1
         ram = psutil.virtual_memory()
         message = (
             f"[!] Process died ({_describe_exit(code)}). "
@@ -314,6 +337,38 @@ def _supervise(
             return False
         print(f"{tag} Restarting from the last finished epoch", flush=True)
         time.sleep(5)
+
+
+def run_queue(pending: queue.Queue, start: Callable) -> None:
+    """
+    Works through (name, config) pairs, one process per GPU at a time. A GPU that
+    becomes free takes the next pair. start(name, config, gpu, active) runs one.
+    """
+    active: dict = {}
+
+    def gpu_track(gpu: Optional[int]) -> None:
+        while not (active.get("stopping") or active.get("out_of_time")):
+            try:
+                name, config = pending.get_nowait()
+            except queue.Empty:
+                return
+            start(name, config, gpu, active)
+
+    gpus = list(range(torch.cuda.device_count())) or [None]
+    tracks = [
+        threading.Thread(target=gpu_track, args=(g,), daemon=True) for g in gpus
+    ]
+    for track in tracks:
+        track.start()
+    try:
+        for track in tracks:
+            track.join()
+    finally:
+        # Interrupting the cell must not leave processes holding the GPUs
+        active["stopping"] = True
+        for proc in [p for p in active.values() if p is not True]:
+            if proc.poll() is None:
+                proc.kill()
 
 
 def run_experiments(
@@ -357,31 +412,19 @@ def run_experiments(
         }
         pending.put((name, config))
 
-    active: dict = {}
+    def start(name, config, gpu, active):
+        done = _paths(data.results_dir, name)["done"]
+        fingerprint = _fingerprint(jobs[name])
+        supervise(
+            name,
+            jobs[name],
+            config,
+            gpu,
+            active,
+            is_done=lambda: _read_done(done, fingerprint) is not None,
+        )
 
-    def gpu_track(gpu: Optional[int]) -> None:
-        while not active.get("stopping"):
-            try:
-                name, config = pending.get_nowait()
-            except queue.Empty:
-                return
-            _supervise(name, jobs[name], config, gpu, active)
-
-    gpus = list(range(torch.cuda.device_count())) or [None]
-    tracks = [
-        threading.Thread(target=gpu_track, args=(g,), daemon=True) for g in gpus
-    ]
-    for track in tracks:
-        track.start()
-    try:
-        for track in tracks:
-            track.join()
-    finally:
-        # Interrupting the cell must not leave processes holding the GPUs
-        active["stopping"] = True
-        for proc in [p for p in active.values() if p is not True]:
-            if proc.poll() is None:
-                proc.kill()
+    run_queue(pending, start)
 
     finished, metrics, performance = [], [], []
     for name in experiments:

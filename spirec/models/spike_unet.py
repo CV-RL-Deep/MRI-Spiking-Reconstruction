@@ -1,4 +1,4 @@
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -15,6 +15,10 @@ class SpikeARUNet(nn.Module):
     2.5D Spiking Autoregressive U-Net executing under Paradigm B.
     Input:  Context stack C_z in R^(B, N, H, W).
     Decodes via Non-Spiking Analog Leaky Membrane Integration over T_sim steps.
+
+    The hidden membrane potentials are returned in metrics["state"]. Passing them
+    to the next call as u_init carries them to the next slice. The readout
+    membrane always starts at zero, so the output cannot simply copy the last one.
     """
 
     def __init__(
@@ -25,6 +29,7 @@ class SpikeARUNet(nn.Module):
         v_threshold: float = 1.0,
         initial_beta: float = 0.8,
         surrogate_alpha: float = 2.0,
+        spiking: bool = True,
     ):
         super().__init__()
         self.t_sim = t_sim
@@ -40,32 +45,35 @@ class SpikeARUNet(nn.Module):
             v_threshold=v_threshold,
             initial_beta=initial_beta,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
         # 2. Encoder Pipeline
         self.enc1 = SpikingResidualBlock(
-            base_filters, surrogate_alpha=surrogate_alpha
+            base_filters, surrogate_alpha=surrogate_alpha, spiking=spiking
         )
         self.down1 = SpikingConvUnit(
             base_filters,
             base_filters * 2,
             stride=2,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
         self.enc2 = SpikingResidualBlock(
-            base_filters * 2, surrogate_alpha=surrogate_alpha
+            base_filters * 2, surrogate_alpha=surrogate_alpha, spiking=spiking
         )
         self.down2 = SpikingConvUnit(
             base_filters * 2,
             base_filters * 4,
             stride=2,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
         # 3. Bottleneck
         self.bottleneck = SpikingResidualBlock(
-            base_filters * 4, surrogate_alpha=surrogate_alpha
+            base_filters * 4, surrogate_alpha=surrogate_alpha, spiking=spiking
         )
 
         # 4. Decoder Pipeline
@@ -74,6 +82,7 @@ class SpikeARUNet(nn.Module):
             base_filters * 4 + base_filters * 2,
             base_filters * 2,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
         self.up1 = nn.Upsample(scale_factor=2, mode="nearest")
@@ -81,6 +90,7 @@ class SpikeARUNet(nn.Module):
             base_filters * 2 + base_filters,
             base_filters,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
         # 5. Non-Spiking Analog Readout
@@ -107,25 +117,29 @@ class SpikeARUNet(nn.Module):
     def forward(
         self,
         ctx_stack: torch.Tensor,
-        u_init: Optional[Dict[str, torch.Tensor]] = None,
-    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        u_init: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, Any]]:
         b, _, h, w = ctx_stack.shape
+        init = u_init or {}
+        state = {}
 
         # A. Analog Drive Injection
         i_drive = self.input_bn(self.input_encoder(ctx_stack))
         # Replicate input current across micro-time tau in {1, ..., T_sim}
         i_seq = i_drive.unsqueeze(0).repeat(self.t_sim, 1, 1, 1, 1)
-        s_in, _ = self.input_plif(i_seq)
+        s_in, state["input"] = self.input_plif(i_seq, init.get("input"))
 
         # B. Encoder Flow
-        s_e1 = self.enc1(s_in)
-        s_d1 = self.down1(s_e1)
+        s_e1, state["enc1"] = self.enc1(s_in, init.get("enc1", (None, None)))
+        s_d1, state["down1"] = self.down1(s_e1, init.get("down1"))
 
-        s_e2 = self.enc2(s_d1)
-        s_d2 = self.down2(s_e2)
+        s_e2, state["enc2"] = self.enc2(s_d1, init.get("enc2", (None, None)))
+        s_d2, state["down2"] = self.down2(s_e2, init.get("down2"))
 
         # C. Bottleneck Flow
-        s_bot = self.bottleneck(s_d2)
+        s_bot, state["bottleneck"] = self.bottleneck(
+            s_d2, init.get("bottleneck", (None, None))
+        )
 
         # D. Decoder Flow with Nearest-Neighbor Upsampling
         t = self.t_sim
@@ -138,7 +152,9 @@ class SpikeARUNet(nn.Module):
         up2_seq = up2_flat.reshape(
             t, b, up2_flat.shape[1], up2_flat.shape[2], up2_flat.shape[3]
         )
-        s_dec2 = self.dec2(torch.cat([up2_seq, s_e2], dim=2))
+        s_dec2, state["dec2"] = self.dec2(
+            torch.cat([up2_seq, s_e2], dim=2), init.get("dec2")
+        )
 
         # Stage 1 Up
         s_dec2_flat = s_dec2.reshape(
@@ -148,7 +164,9 @@ class SpikeARUNet(nn.Module):
         up1_seq = up1_flat.reshape(
             t, b, up1_flat.shape[1], up1_flat.shape[2], up1_flat.shape[3]
         )
-        s_dec1 = self.dec1(torch.cat([up1_seq, s_e1], dim=2))
+        s_dec1, state["dec1"] = self.dec1(
+            torch.cat([up1_seq, s_e1], dim=2), init.get("dec1")
+        )
 
         # E. Non-Spiking Analog Membrane Voltage Integration
         dec1_flat = s_dec1.reshape(t * b, s_dec1.shape[2], h, w)
@@ -174,6 +192,7 @@ class SpikeARUNet(nn.Module):
         metrics = {
             "mean_spike_rate": mean_spike_rate,
             "synops_ratio": (mean_spike_rate * self.t_sim).detach().item(),
+            "state": state,
         }
 
         return x_hat, metrics

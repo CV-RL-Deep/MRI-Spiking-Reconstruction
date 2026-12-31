@@ -58,6 +58,14 @@ class FastSigmoidSurrogate(torch.autograd.Function):
         return grad_u, None
 
 
+def smooth_atan(x: torch.Tensor, alpha: float = 2.0) -> torch.Tensor:
+    """
+    Non-spiking counterpart of surrogate_atan, with values between 0 and 1.
+    Its true derivative is exactly the surrogate gradient of the spike.
+    """
+    return torch.atan(alpha * x) / math.pi + 0.5
+
+
 def surrogate_atan(x: torch.Tensor, alpha: float = 2.0) -> torch.Tensor:
     return ArcTanSurrogate.apply(x, alpha)
 

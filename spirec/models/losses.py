@@ -74,6 +74,32 @@ class FocalFrequencyLoss(nn.Module):
         return torch.mean(weight_matrix * diff_matrix)
 
 
+class SharedLoss(nn.Module):
+    """
+    One loss for every model of the stateful experiment: L1, edges and focal
+    frequency, with the weights of the spiking models' loss. It has no mask and
+    no firing-rate term, so its value can be compared between all models.
+    """
+
+    def __init__(self, config: Config):
+        super().__init__()
+        self.lambda_grad = config.train.lambda_grad
+        self.lambda_ffl = config.train.lambda_spec
+        self.grad_loss = GradientSharpnessLoss()
+        self.ffl_loss = FocalFrequencyLoss(alpha=1.0)
+
+    def forward(
+        self, pred: torch.Tensor, target: torch.Tensor
+    ) -> Tuple[torch.Tensor, dict]:
+        """pred, target: (B, 1, H, W). Returns the total and its detached parts."""
+        l1 = F.l1_loss(pred, target)
+        l_grad = self.grad_loss(pred, target)
+        l_ffl = self.ffl_loss(pred, target)
+        total = l1 + self.lambda_grad * l_grad + self.lambda_ffl * l_ffl
+        parts = {"loss": total, "l1": l1, "grad": l_grad, "ffl": l_ffl}
+        return total, {k: v.detach() for k, v in parts.items()}
+
+
 class CompositeLoss(nn.Module):
     """
     Master composite loss engine handling Vanilla, Baseline, and Spiking regularizers.

@@ -6,6 +6,7 @@ from spirec.models.losses import (
     CompositeLoss,
     FocalFrequencyLoss,
     GradientSharpnessLoss,
+    SharedLoss,
     SpectralLoss,
 )
 from spirec.models.alif_unet import SpikeALIFARUNet
@@ -40,6 +41,7 @@ class ModelBuilder:
                 v_threshold=config.snn.v_threshold,
                 initial_beta=config.snn.initial_beta,
                 surrogate_alpha=config.snn.surrogate_alpha,
+                spiking=config.snn.spiking,
             )
         elif arch == "spike_alif_unet":
             return SpikeALIFARUNet(
@@ -62,6 +64,7 @@ __all__ = [
     "SpikeARUNet",
     "SpikeALIFARUNet",
     "CompositeLoss",
+    "SharedLoss",
     "GradientSharpnessLoss",
     "SpectralLoss",
     "FocalFrequencyLoss",

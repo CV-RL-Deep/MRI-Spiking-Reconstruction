@@ -22,6 +22,7 @@ class SpikingConfig:
     surrogate_alpha: float = (
         2.0  # Steepness parameter for ArcTan surrogate gradient
     )
+    spiking: bool = True  # False: smooth activation instead of 0/1 spikes
     learnable_beta: bool = True  # Enable parametric decay estimation (PLIF)
     stateful_across_slices: bool = (
         False  # Carry membrane potential forward along z-axis
@@ -114,6 +115,35 @@ class TrainingConfig:
 
 
 @dataclass
+class SequenceConfig:
+    """Training and evaluation on runs of consecutive slices (stateful experiment)."""
+
+    length: int = 8  # Target slices per sequence, predicted in order
+    batch_size: int = 8  # Sequences per batch
+    sequences_per_epoch: int = 640
+    # Real slices kept before the first target. Fixed, so that models with a
+    # smaller neighborhood train on exactly the same targets.
+    max_context: int = 3
+
+    # Stage "real": every context slice is real
+    epochs_real: int = 32
+    lr_real: float = 3.14159e-4
+    # Stage "own": starts from the best "real" epoch. Predictions from number
+    # own_from onwards (counted from 0) see the model's own output as context.
+    epochs_own: int = 10
+    lr_own: float = 1e-4
+    own_from: int = 4
+    lr_final_ratio: float = 0.1  # Cosine decay to this share of the stage's rate
+
+    val_sequences_per_volume: int = 4
+    bn_calibration_batches: int = 10
+
+    # Rollouts
+    warmup: int = 8  # Real slices predicted first, to build up the state
+    rollout_steps: int = 40
+
+
+@dataclass
 class Config:
     """Root configuration object containing all operational parameters."""
 
@@ -122,6 +152,7 @@ class Config:
     data: DataConfig = field(default_factory=DataConfig)
     aug: AugmentationConfig = field(default_factory=AugmentationConfig)
     train: TrainingConfig = field(default_factory=TrainingConfig)
+    seq: SequenceConfig = field(default_factory=SequenceConfig)
     seed: int = 42
 
     def __post_init__(self):

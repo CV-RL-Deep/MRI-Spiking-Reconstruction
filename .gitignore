@@ -4,3 +4,6 @@ test_checkpoints/
 ./checkpoints/
 ./data/
 project-dump.md
+stateful_runs/
+spirec_store/
+stateful_*.zip

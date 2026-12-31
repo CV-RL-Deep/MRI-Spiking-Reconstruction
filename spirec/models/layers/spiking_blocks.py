@@ -21,6 +21,7 @@ class SpikingConvUnit(nn.Module):
         stride: int = 1,
         padding: int = 1,
         surrogate_alpha: float = 2.0,
+        spiking: bool = True,
     ):
         super().__init__()
         self.conv = nn.Conv2d(
@@ -32,9 +33,14 @@ class SpikingConvUnit(nn.Module):
             bias=False,
         )
         self.bn = nn.BatchNorm2d(out_channels)
-        self.plif = PLIF(out_channels, surrogate_alpha=surrogate_alpha)
+        self.plif = PLIF(
+            out_channels, surrogate_alpha=surrogate_alpha, spiking=spiking
+        )
 
-    def forward(self, s_seq: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self, s_seq: torch.Tensor, u_init: Optional[torch.Tensor] = None
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Returns the output spikes and the final membrane potential."""
         # Input shape: (T, B, C, H, W)
         t, b, c, h, w = s_seq.shape
         s_flat = s_seq.reshape(t * b, c, h, w)
@@ -43,8 +49,7 @@ class SpikingConvUnit(nn.Module):
         _, c_out, h_out, w_out = curr_flat.shape
         curr_seq = curr_flat.reshape(t, b, c_out, h_out, w_out)
 
-        spikes, _ = self.plif(curr_seq)
-        return spikes
+        return self.plif(curr_seq, u_init=u_init)
 
 
 class SpikingResidualBlock(nn.Module):
@@ -53,7 +58,12 @@ class SpikingResidualBlock(nn.Module):
     S_out = S_in + ConvBlock2(ConvBlock1(S_in))
     """
 
-    def __init__(self, channels: int, surrogate_alpha: float = 2.0):
+    def __init__(
+        self,
+        channels: int,
+        surrogate_alpha: float = 2.0,
+        spiking: bool = True,
+    ):
         super().__init__()
         self.unit1 = SpikingConvUnit(
             channels,
@@ -61,6 +71,7 @@ class SpikingResidualBlock(nn.Module):
             kernel_size=3,
             padding=1,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
         self.unit2 = SpikingConvUnit(
             channels,
@@ -68,13 +79,21 @@ class SpikingResidualBlock(nn.Module):
             kernel_size=3,
             padding=1,
             surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
-    def forward(self, s_seq: torch.Tensor) -> torch.Tensor:
-        residual = s_seq
-        out = self.unit1(s_seq)
-        out = self.unit2(out)
-        return residual + out
+    def forward(
+        self,
+        s_seq: torch.Tensor,
+        u_init: Tuple[Optional[torch.Tensor], Optional[torch.Tensor]] = (
+            None,
+            None,
+        ),
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Returns the output and the final membrane potentials of both units."""
+        out, u1 = self.unit1(s_seq, u_init[0])
+        out, u2 = self.unit2(out, u_init[1])
+        return s_seq + out, (u1, u2)
 
 
 class SpikingConvUnitALIF(nn.Module):
