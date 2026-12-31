@@ -217,6 +217,7 @@ def fake_metrics(drift_by_model, n_volumes=30, seeds=(0, 1, 2)):
         ((0.10, 0.10, 0.20, 0.20), "Memory reduces drift"),
         ((0.10, 0.20, 0.10, 0.20), "Spikes reduce drift"),
         ((0.20, 0.20, 0.20, 0.20), "No reliable difference"),
+        ((0.20, 0.30, 0.20, 0.15), "Hypothesis not supported"),
     ],
 )
 def test_decision_rule(drifts, expected):

@@ -264,6 +264,7 @@ CONTRASTS = {
     "SNN-carry - vanilla U-Net": {"snn_carry": 1, "vanilla_unet": -1},
 }
 SPIKES_CARRY, MEMORY_SNN, MEMORY_TWIN, SPIKES_RESET = list(CONTRASTS)[:4]
+SNN_VANILLA = "SNN-carry - vanilla U-Net"
 
 
 def volume_table(metrics: pd.DataFrame) -> pd.DataFrame:
@@ -414,13 +415,23 @@ def verdict(
     if better(SPIKES_CARRY) and better(MEMORY_SNN):
         if worse:
             return "Inconclusive: SNN-carry drifts less, but its rollouts are worse"
-        return "Hypothesis supported: SNN-carry drifts less than both controls"
+        text = "Hypothesis supported: SNN-carry drifts less than both controls"
+        if ("drift", SNN_VANILLA) in part.index:
+            dense = part.loc[("drift", SNN_VANILLA)]
+            if dense["reliable"] and dense["effect"] > 0:
+                text += ", but more than the vanilla U-Net"
+        return text
     if main["reliable"] and main["effect"] > 0:
         return "Hypothesis rejected: SNN-carry drifts more than Twin-carry"
     if better(SPIKES_CARRY) and better(SPIKES_RESET):
         return "Spikes reduce drift, carried memory is not needed"
     if better(MEMORY_SNN) and better(MEMORY_TWIN):
         return "Memory reduces drift, spikes are not needed"
+    if better(SPIKES_CARRY):
+        return (
+            "Hypothesis not supported: SNN-carry drifts less than Twin-carry, "
+            "but not less than SNN-reset"
+        )
     gain = max(0.0, -main["ci_low"])
     return (
         "No reliable difference between SNN-carry and Twin-carry. An SNN "
