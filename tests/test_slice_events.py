@@ -241,3 +241,30 @@ def test_second_stage_can_start_from_the_last_epoch(
     name = config.model.name
     table = pd.read_csv(tmp_path / "r" / f"metrics_{name}_own.csv")
     assert set(table["checkpoint"]) == {"last"}
+
+
+def test_activity_of_every_batch_is_filed_under_its_own_step(
+    store, volumes  # noqa: F811
+):
+    """Volumes in several batches give the same table as all in one."""
+    import os
+
+    model, config = model_for("snn_events_slice")
+    config.seq.warmup, config.seq.rollout_steps = 2, 6
+    paths = {os.path.basename(p): p for p in volumes[:4]}
+    tables = []
+    for size in (4, 2):
+        evaluator = drift.DriftEvaluator(
+            config, store, paths, torch.device("cpu"), batch_size=size
+        )
+        predictor = SlicePredictor(model.eval(), config)
+        _, table = evaluator.predict(predictor, own_context=False)
+        tables.append(table.set_index(["layer", "k"]).sort_index())
+    assert tables[1].index.get_level_values("k").max() == 6
+    assert tables[0].index.equals(tables[1].index)
+    layer = "input_plif"
+    pd.testing.assert_series_equal(
+        tables[0].loc[layer, "activity"],
+        tables[1].loc[layer, "activity"],
+        rtol=1e-4,
+    )

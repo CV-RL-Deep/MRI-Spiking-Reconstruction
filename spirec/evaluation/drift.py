@@ -131,7 +131,7 @@ class DriftEvaluator:
                     activity.add_events(predictor.encoder.density)
                     activity.next_step(step)
 
-                activity.weight = len(names)
+                activity.weight, activity.step = len(names), 0
                 with torch.autocast(self.device.type, enabled=amp):
                     preds = predictor.run(
                         slices.float(),
