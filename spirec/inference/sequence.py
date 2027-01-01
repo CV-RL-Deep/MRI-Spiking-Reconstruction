@@ -4,6 +4,7 @@ import torch
 import torch.nn as nn
 
 from spirec.configs.config import Config
+from spirec.inference.encoding import SliceEncoder
 
 
 class SlicePredictor:
@@ -17,10 +18,12 @@ class SlicePredictor:
         self.carry = self.spiking_api and config.snn.stateful_across_slices
         self.n_ctx = config.data.neighborhood
         self.max_ctx = config.seq.max_context
+        self.encoder = SliceEncoder(config)
+        self.predict_change = config.encoding.predict_change
 
     def __call__(self, ctx: torch.Tensor, target: torch.Tensor, state):
         """
-        ctx: (B, N, H, W). target: (B, 1, H, W), read by the masked baseline only,
+        ctx: (B, C, H, W) from the encoder. target: (B, 1, H, W), read by the masked baseline only,
         which gets the outline of the brain in it.
         """
         if self.masked:
@@ -54,13 +57,16 @@ class SlicePredictor:
         history: List[torch.Tensor] = [
             slices[:, i : i + 1] for i in range(self.max_ctx)
         ]
+        self.encoder.start(history)
         state, preds = None, []
         for t in range(slices.shape[1] - self.max_ctx):
             target = slices[:, self.max_ctx + t][:, None]
             if wipe_from is not None and t >= wipe_from:
                 state = None
-            ctx = torch.cat(history[-self.n_ctx :], dim=1)
+            ctx = self.encoder.context(history)
             pred, state = self(ctx, target, state)
+            if self.predict_change:
+                pred = history[-1] + pred
             preds.append(pred)
             if own_from is not None and t >= own_from - 1:
                 # As in the rollouts. Gradients do not pass through the feedback
@@ -69,4 +75,5 @@ class SlicePredictor:
                 history.append(target)
             if on_step is not None:
                 on_step(t)
+            self.encoder.push(history[-1])
         return torch.cat(preds, dim=1)

@@ -144,6 +144,16 @@ class SequenceConfig:
 
 
 @dataclass
+class EncodingConfig:
+    """What the models see and predict (slice-events experiment)."""
+
+    inputs: str = "slices"  # See spirec/inference/encoding.py
+    threshold: float = 0.05  # Change of intensity that sends one event
+    # Predict the change that is added to the last slice, not the slice itself
+    predict_change: bool = False
+
+
+@dataclass
 class Config:
     """Root configuration object containing all operational parameters."""
 
@@ -153,6 +163,7 @@ class Config:
     aug: AugmentationConfig = field(default_factory=AugmentationConfig)
     train: TrainingConfig = field(default_factory=TrainingConfig)
     seq: SequenceConfig = field(default_factory=SequenceConfig)
+    encoding: EncodingConfig = field(default_factory=EncodingConfig)
     seed: int = 42
 
     def __post_init__(self):

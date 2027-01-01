@@ -30,8 +30,11 @@ class SpikeARUNet(nn.Module):
         initial_beta: float = 0.8,
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
+        predict_change: bool = False,
     ):
         super().__init__()
+        # A change can be negative, a slice cannot
+        self.squash = torch.tanh if predict_change else torch.sigmoid
         self.t_sim = t_sim
         self.base_filters = base_filters
 
@@ -180,7 +183,7 @@ class SpikeARUNet(nn.Module):
 
         for tau in range(self.t_sim):
             u_out = beta_ro * u_out + currents[tau]
-            accumulated_slices.append(torch.sigmoid(u_out))
+            accumulated_slices.append(self.squash(u_out))
 
         x_hat = torch.stack(accumulated_slices, dim=0).mean(dim=0)
 

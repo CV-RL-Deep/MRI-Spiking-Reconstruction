@@ -49,6 +49,7 @@ PROTOCOL = 2
 EVALUATION_FILES = (
     "evaluation/drift.py",
     "evaluation/metrics.py",
+    "inference/encoding.py",
     "inference/position_norm.py",
     "inference/sequence.py",
 )
@@ -64,6 +65,28 @@ MODELS = {
     "masked_unet": dict(architecture="baseline_unet"),
 }
 STATE_MODELS = list(MODELS)[:4]
+
+# Slice-events experiment: <body>_<input>_<output>, all with carried state.
+# Without any slice in its input, events_only can only predict a change.
+EVENT_MODELS = {
+    f"{body}_{name}_{output}": dict(
+        architecture="spike_unet",
+        spiking=body == "snn",
+        carry=True,
+        inputs=inputs,
+        predict_change=output == "change",
+    )
+    for name, inputs in (
+        ("events", "events"),
+        ("slices", "slices"),
+        ("only", "events_only"),
+        ("changes", "changes"),
+    )
+    for output in ("slice", "change")
+    for body in ("snn", "twin")
+    if not (name == "only" and output == "slice")
+}
+CHECKPOINTS = ("best", "last")
 EXAMPLES = 3  # Test volumes whose rollouts go into the small results archive
 
 
@@ -93,7 +116,7 @@ def make_runs(
     for seed in seeds:
         for n_ctx in contexts:
             for model in models:
-                spec = MODELS[model]
+                spec = {**MODELS, **EVENT_MODELS}[model]
                 config = copy.deepcopy(base or Config())
                 config.seed = seed
                 config.model.name = run_name(model, n_ctx, seed)
@@ -104,6 +127,10 @@ def make_runs(
                 config.snn.t_sim = 2
                 config.snn.spiking = spec.get("spiking", True)
                 config.snn.stateful_across_slices = spec.get("carry", False)
+                config.encoding.inputs = spec.get("inputs", "slices")
+                config.encoding.predict_change = spec.get(
+                    "predict_change", False
+                )
                 runs[config.model.name] = config
     return runs
 
@@ -153,6 +180,11 @@ def training_fingerprint(
     """Settings and data that decide the trained weights, free of folder names."""
     settings = json.loads(json.dumps(dataclasses.asdict(config)))
     data = settings.pop("data")
+    encoding = settings.pop("encoding")
+    if encoding["inputs"].startswith("events") or encoding["predict_change"]:
+        settings["encoding"] = encoding
+    elif encoding["inputs"] != "slices":
+        settings["encoding"] = encoding["inputs"]  # The threshold is not used
     return _digest(
         {
             "protocol": protocol,
@@ -229,26 +261,31 @@ def run_worker(job_path: str) -> None:
             evaluator = drift.DriftEvaluator(
                 config, store, job["test_paths"], device
             )
-        _evaluate(trainer, evaluator, stage, results, name)
+        _evaluate(
+            trainer, evaluator, stage, results, name, kinds=job["checkpoints"]
+        )
         _write_atomic(
             _done_path(results, name, stage), json.dumps({"fingerprint": mark})
         )
         print(
-            f"[{stage}] Rolled out {len(evaluator.names)} test volumes in "
+            f"[{stage}] Rolled out {len(evaluator.names)} volumes in "
             f"{time.time() - t_start:.0f}s",
             flush=True,
         )
 
 
-def _evaluate(trainer, evaluator, stage, results, name, epochs=None) -> None:
+def _evaluate(
+    trainer, evaluator, stage, results, name, epochs=None, kinds=CHECKPOINTS
+) -> None:
     """
     epochs: {"last": its number} if the model already holds the only weights to
-    score. Otherwise the best and the last epoch are loaded.
+    score. Otherwise the epochs in kinds are loaded.
     """
     predictor = trainer.predict
     tables, activity = [], []
-    main = "last" if epochs else "best"  # Gets all extras, such as the images
-    for checkpoint in epochs or ("best", "last"):
+    kinds = list(epochs or kinds)
+    main = kinds[0]  # Gets all extras, such as the images
+    for checkpoint in kinds:
         if epochs:
             epoch = epochs[checkpoint]
         else:
@@ -314,6 +351,7 @@ def run_session(
     stages: Sequence[str] = STAGES,
     rollout_split: str = "test",
     max_volumes: Optional[int] = None,
+    checkpoints: Sequence[str] = CHECKPOINTS,
 ) -> List[str]:
     """
     Works through the runs, one per GPU at a time, until they or the hours end.
@@ -321,7 +359,7 @@ def run_session(
     Calling it again, also in a later session with the same root folder,
     continues where it stopped. rollout_split names the
     volumes to roll out: "val" for pilots, so that no decision is made on the test
-    volumes. max_volumes limits their number.
+    volumes. max_volumes limits their number. checkpoints: epochs to score.
 
     Returns:
         Names of the runs that are complete.
@@ -365,6 +403,7 @@ def run_session(
             "store": os.path.abspath(store_dir),
             "test_paths": test_paths,
             "stages": list(stages),
+            "checkpoints": list(checkpoints),
         }
         supervise(
             name,

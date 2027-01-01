@@ -126,6 +126,11 @@ class DriftEvaluator:
                     inside.append(self.store.inside(name))
                 slices = torch.from_numpy(np.stack(stacks)).to(self.device)
                 mask = torch.from_numpy(np.stack(inside))[:, None]
+
+                def on_step(step):
+                    activity.add_events(predictor.encoder.density)
+                    activity.next_step(step)
+
                 activity.weight = len(names)
                 with torch.autocast(self.device.type, enabled=amp):
                     preds = predictor.run(
@@ -134,7 +139,7 @@ class DriftEvaluator:
                         # The first generated slice still has real context only
                         own_from=seq.warmup + 1 if own_context else None,
                         wipe_from=seq.warmup if wipe else None,
-                        on_step=activity.next_step,
+                        on_step=on_step,
                     )
                 for name, pred in zip(names, preds[:, seq.warmup :]):
                     volumes[name] = self._to_native(name, pred)
@@ -213,6 +218,14 @@ class _ActivityLog:
             )
 
         return record
+
+    def add_events(self, density) -> None:
+        """Share of tissue pixels with an event in the newest input map."""
+        if density is not None:
+            key = ("input_events", self.step)
+            self.sums[key] = self.sums.get(key, 0) + self.weight * np.array(
+                [float(density), 0.0, 0.0, 1.0]
+            )
 
     def next_step(self, step: int) -> None:
         self.step = step + 1

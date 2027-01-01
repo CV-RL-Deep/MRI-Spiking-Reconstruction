@@ -29,8 +29,16 @@ class DenseUNet2p5D(nn.Module):
       - Baseline: Input is (B, N+1, H, W) where channel N is the target mask
     """
 
-    def __init__(self, in_channels: int = 3, out_channels: int = 1, base_filters: int = 32):
+    def __init__(
+        self,
+        in_channels: int = 3,
+        out_channels: int = 1,
+        base_filters: int = 32,
+        predict_change: bool = False,
+    ):
         super().__init__()
+        # A change can be negative, a slice cannot
+        self.squash = torch.tanh if predict_change else torch.sigmoid
         self.in_channels = in_channels
 
         # Encoder
@@ -78,6 +86,6 @@ class DenseUNet2p5D(nn.Module):
         d2 = self.dec2(torch.cat([self.up2(d3), e2], dim=1).contiguous())
         d1 = self.dec1(torch.cat([self.up1(d2), e1], dim=1).contiguous())
 
-        # Output bounded to [0.0, 1.0]
-        return torch.sigmoid(self.final_conv(d1))
+        # Output bounded to [0.0, 1.0], or to [-1.0, 1.0] for a change
+        return self.squash(self.final_conv(d1))
 
