@@ -317,7 +317,10 @@ def volume_table(metrics: pd.DataFrame) -> pd.DataFrame:
 
 
 def contrast_table(
-    table: pd.DataFrame, n_boot: int = 10000, seed: int = 0
+    table: pd.DataFrame,
+    n_boot: int = 10000,
+    seed: int = 0,
+    contrasts: Dict[str, Dict[str, int]] = CONTRASTS,
 ) -> pd.DataFrame:
     """
     Paired differences between models, for seeds that all of them have.
@@ -333,7 +336,7 @@ def contrast_table(
         cube = part.pivot(
             index="volume", columns=["model", "seed"], values="value"
         )
-        for name, weights in CONTRASTS.items():
+        for name, weights in contrasts.items():
             if not set(weights) <= set(part["model"]):
                 continue
             seeds = sorted(

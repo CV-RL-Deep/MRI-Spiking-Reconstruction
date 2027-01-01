@@ -1,3 +1,5 @@
+import json
+
 import pandas as pd
 import pytest
 import torch
@@ -135,3 +137,107 @@ def test_pilot_report_follows_the_plan(loss, stop):
     text = slice_events.pilot_report(table)
     assert text.startswith("Best event input: Events, predicting the change")
     assert ("STOP" in text) == stop
+
+
+def full_metrics(levels):
+    """levels: rollout SSIM by model. With real context it is always 0.9."""
+    rows = []
+    for model, level in levels.items():
+        for seed in range(3):
+            for i, volume in enumerate("abcd"):
+                for k in range(1, 13):
+                    noise = 0.001 * (i + seed)
+                    rows.append((model, seed, "real", volume, k, 0.9, 0.1))
+                    rows.append(
+                        (model, seed, "rollout", volume, k, level + noise, 0.2)
+                    )
+    names = ["model", "seed", "context", "volume", "k", "SSIM", "MAE"]
+    return pd.DataFrame(rows, columns=names).assign(
+        n_ctx=3, stage="real", checkpoint="last"
+    )
+
+
+@pytest.mark.parametrize(
+    "snn,twin,slices,start",
+    [
+        (0.6, 0.5, 0.4, "Hypothesis supported"),
+        (0.5, 0.6, 0.4, "Hypothesis not supported: SNN-events does not drift"),
+        (0.6, 0.5, 0.7, "Hypothesis not supported: SNN-events does not drift"),
+    ],
+)
+def test_event_verdict_needs_every_part(snn, twin, slices, start):
+    metrics = full_metrics(
+        {
+            "snn_events_slice": snn,
+            "twin_events_slice": twin,
+            "snn_carry": slices,
+            "twin_carry": 0.5,
+        }
+    )
+    table = drift.contrast_table(
+        drift.volume_table(metrics),
+        n_boot=200,
+        contrasts=slice_events.EVENT_CONTRASTS,
+    )
+    assert slice_events.event_verdict(table, 10, "real").startswith(start)
+    assert slice_events.event_verdict(table, 10, "own").startswith("Not decided")
+
+
+def test_reference_has_to_use_the_same_split(tmp_path):
+    folder = tmp_path / "in" / "corrected_n3"
+    (folder / "results").mkdir(parents=True)
+    (folder / "split.json").write_text(json.dumps({"test": ["a"]}))
+    full_metrics({"snn_carry": 0.4, "snn_reset": 0.3}).to_csv(
+        folder / "results" / "metrics_x.csv", index=False
+    )
+    search = str(tmp_path / "in")
+    table = slice_events.reference_metrics(search, "", {"test": ["a"]})
+    assert set(table["model"]) == {"snn_carry"}
+    with pytest.raises(RuntimeError, match="split"):
+        slice_events.reference_metrics(search, "", {"test": ["b"]})
+    empty = str(tmp_path / "none")
+    assert slice_events.reference_metrics(empty, "", {}) is None
+
+
+def test_second_stage_can_start_from_the_last_epoch(
+    store, tmp_path, monkeypatch  # noqa: F811
+):
+    """The worker hands the last weights of stage "real" to stage "own"."""
+    import dataclasses
+
+    from spirec.training.sequence_trainer import SequenceTrainer
+
+    _, config = model_for("snn_events_slice")
+    config.data.weights_dir = str(tmp_path / "w")
+    config.data.results_dir = str(tmp_path / "r")
+    (tmp_path / "r").mkdir()
+    names = list(store.volumes)
+    job = {
+        "config": dataclasses.asdict(config),
+        "split": {"train": names[:16], "val": names[16:20], "test": names[20:]},
+        "store": str(tmp_path / "store"),
+        "test_paths": {n: str(tmp_path / n) for n in names[20:]},
+        "stages": ["real", "own"],
+        "checkpoints": ["last"],
+        "own_start": "last",
+    }
+    path = tmp_path / "job.json"
+    path.write_text(json.dumps(job))
+    starts, fit = {}, SequenceTrainer.fit
+
+    def spy(self, stage, start=None):
+        starts[stage] = start
+        return fit(self, stage, start)
+
+    monkeypatch.setattr(SequenceTrainer, "fit", spy)
+    monkeypatch.setattr(stateful, "protect_worker", lambda: None)
+    stateful.run_worker(str(path))
+    last = torch.load(
+        SequenceTrainer.path(config, "real", "last"), weights_only=True
+    )["model"]
+    assert starts["real"] is None
+    for key, value in last.items():
+        torch.testing.assert_close(starts["own"][key], value)
+    name = config.model.name
+    table = pd.read_csv(tmp_path / "r" / f"metrics_{name}_own.csv")
+    assert set(table["checkpoint"]) == {"last"}

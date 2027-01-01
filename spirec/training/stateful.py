@@ -250,7 +250,12 @@ def run_worker(job_path: str) -> None:
     )
     evaluator = None
     for stage in job["stages"]:
-        history = trainer.fit(stage)
+        start = None
+        if stage == "own" and job["own_start"] == "last":
+            path = SequenceTrainer.path(config, "real", "last")
+            state = torch.load(path, map_location=device, weights_only=True)
+            start = state["model"]
+        history = trainer.fit(stage, start)
         pd.DataFrame(history).assign(**parse_name(name)).to_csv(
             os.path.join(results, f"history_{name}_{stage}.csv"), index=False
         )
@@ -352,6 +357,7 @@ def run_session(
     rollout_split: str = "test",
     max_volumes: Optional[int] = None,
     checkpoints: Sequence[str] = CHECKPOINTS,
+    own_start: str = "best",
 ) -> List[str]:
     """
     Works through the runs, one per GPU at a time, until they or the hours end.
@@ -360,6 +366,7 @@ def run_session(
     continues where it stopped. rollout_split names the
     volumes to roll out: "val" for pilots, so that no decision is made on the test
     volumes. max_volumes limits their number. checkpoints: epochs to score.
+    own_start: epoch of stage "real" that stage "own" begins with, best or last.
 
     Returns:
         Names of the runs that are complete.
@@ -404,6 +411,7 @@ def run_session(
             "test_paths": test_paths,
             "stages": list(stages),
             "checkpoints": list(checkpoints),
+            "own_start": own_start,
         }
         supervise(
             name,

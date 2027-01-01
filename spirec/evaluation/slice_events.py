@@ -1,9 +1,11 @@
-"""The slice-events experiment: event threshold, pilot report and pilot figure."""
+"""The slice-events experiment: threshold, pilot and the analysis of the full run."""
 
+import glob
 import json
 import os
+import zipfile
 
-from typing import Sequence, Tuple
+from typing import Optional, Sequence, Tuple
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -15,7 +17,12 @@ from skimage.metrics import structural_similarity
 from spirec.configs.config import Config
 from spirec.data.slice_store import SliceStore
 from spirec.evaluation.drift import SHORT_HORIZON, rollout_start, testable
-from spirec.evaluation.stateful_figures import FLOOR_STYLE, RC, _save
+from spirec.evaluation.stateful_figures import (
+    FLOOR_STYLE,
+    RC,
+    STAGE_TITLES,
+    _save,
+)
 from spirec.inference.encoding import encode_step
 from spirec.training.runner import _write_atomic
 
@@ -181,3 +188,129 @@ def event_density(activity: pd.DataFrame) -> pd.DataFrame:
     """Share of tissue pixels with an event, with real and with own context."""
     part = activity[(activity["layer"] == "input_events") & (activity["k"] >= 2)]
     return part.pivot_table(index="model", columns="context", values="activity")
+
+
+# -- Full run ----------------------------------------------------------------
+
+# The models with slices as input are those of the stateful experiment
+SPIKES = "Spikes, with events (SNN-events - Twin-events)"
+EVENTS_SNN = "Events, in the SNN (SNN-events - SNN-slices)"
+EVENT_CONTRASTS = {
+    SPIKES: {"snn_events_slice": 1, "twin_events_slice": -1},
+    EVENTS_SNN: {"snn_events_slice": 1, "snn_carry": -1},
+    "Events, in the twin (Twin-events - Twin-slices)": {
+        "twin_events_slice": 1,
+        "twin_carry": -1,
+    },
+    "Spikes, with slices (SNN-slices - Twin-slices)": {
+        "snn_carry": 1,
+        "twin_carry": -1,
+    },
+    "Extra event gain from spikes (interaction)": {
+        "snn_events_slice": 1,
+        "snn_carry": -1,
+        "twin_events_slice": -1,
+        "twin_carry": 1,
+    },
+    "SNN-events - vanilla U-Net": {"snn_events_slice": 1, "vanilla_unet": -1},
+}
+EVENT_STYLE = {
+    "snn_events_slice": ("SNN, events", "#257de0", "-"),
+    "snn_carry": ("SNN, slices", "#257de0", (0, (4, 2))),
+    "twin_events_slice": ("Twin, events", "#f47230", "-"),
+    "twin_carry": ("Twin, slices", "#f47230", (0, (4, 2))),
+    "vanilla_unet": ("Vanilla U-Net", "#444444", "-"),
+    "masked_unet": ("Masked U-Net", "#444444", (0, (1, 1.5))),
+}
+REFERENCE = "corrected_n3"  # Folder of the corrected stateful experiment
+
+
+def reference_metrics(
+    search: str, temp: str, split: dict
+) -> Optional[pd.DataFrame]:
+    """
+    Metrics of the models with slices as input, from an attached output or
+    results archive of stage-two-corrected.ipynb. None if there is none.
+    """
+    folders = glob.glob(os.path.join(search, "**", REFERENCE), recursive=True)
+    archives = glob.glob(
+        os.path.join(search, "**", f"stateful_results_{REFERENCE}.zip"),
+        recursive=True,
+    )
+    if not folders and archives:
+        with zipfile.ZipFile(archives[0]) as zf:
+            zf.extractall(temp)
+        folders = [os.path.join(temp, REFERENCE)]
+    for folder in folders:
+        files = glob.glob(os.path.join(folder, "results", "metrics_*.csv"))
+        if not files:
+            continue
+        with open(os.path.join(folder, "split.json")) as stream:
+            if json.load(stream) != split:
+                raise RuntimeError(f"{folder} uses another data split")
+        table = pd.concat(map(pd.read_csv, sorted(files)), ignore_index=True)
+        return table[
+            table["model"].isin(EVENT_STYLE) & (table["checkpoint"] == "last")
+        ]
+    return None
+
+
+def event_verdict(contrasts: pd.DataFrame, horizon: int, stage: str) -> str:
+    """The decision rule of the plan."""
+    part = contrasts[
+        (contrasts["horizon"] == horizon) & (contrasts["stage"] == stage)
+    ].set_index(["measure", "contrast"])
+    needed = [(m, c) for m in ("drift", "rollout_ssim") for c in (SPIKES, EVENTS_SNN)]
+    if not set(needed) <= set(part.index):
+        return "Not decided: the models with slices as input are missing"
+
+    def holds(measure: str, contrast: str, sign: int) -> bool:
+        row = part.loc[(measure, contrast)]
+        return bool(row["reliable"]) and sign * row["effect"] > 0
+
+    failed = []
+    if not holds("drift", SPIKES, -1):
+        failed.append("SNN-events does not drift reliably less than Twin-events")
+    if not holds("drift", EVENTS_SNN, -1):
+        failed.append("SNN-events does not drift reliably less than SNN-slices")
+    for contrast in (SPIKES, EVENTS_SNN):
+        if holds("rollout_ssim", contrast, -1):
+            other = contrast.split(" - ")[1].rstrip(")")
+            failed.append(f"its rollout SSIM is reliably below {other}")
+    if failed:
+        return "Hypothesis not supported: " + "; ".join(failed)
+    return "Hypothesis supported"
+
+
+def event_figure(metrics: pd.DataFrame, floor: pd.DataFrame, folder: str):
+    """Rollout SSIM and drift by step. Columns: training stage."""
+    mean = metrics.groupby(["stage", "model", "context", "k"])["SSIM"].mean()
+    stages = [s for s in STAGE_TITLES if s in set(metrics["stage"])]
+    base = floor[floor["context"] == "rollout"].groupby("k")["SSIM"].mean()
+    with plt.rc_context(RC):
+        fig, axes = plt.subplots(
+            2, len(stages), figsize=(4.75 * len(stages), 6.4),
+            sharex=True, sharey="row", squeeze=False,
+        )
+        for col, stage in zip(axes.T, stages):
+            for model, (label, color, ls) in EVENT_STYLE.items():
+                if (stage, model, "rollout") not in mean.index.droplevel("k"):
+                    continue
+                own = mean[stage, model, "rollout"]
+                look = dict(color=color, ls=ls, lw=2, label=label)
+                col[0].plot(own.index, own, **look)
+                col[1].plot(
+                    own.index, mean[stage, model, "real"] - own, **look
+                )
+            col[0].plot(base.index, base, **FLOOR_STYLE)
+            col[0].set_title(STAGE_TITLES[stage])
+            col[1].set_xlabel("Rollout step")
+        axes[0, 0].set_ylabel("Rollout SSIM (higher is better)")
+        axes[1, 0].set_ylabel("Drift (lower is better)")
+        fig.tight_layout()
+        fig.legend(
+            *axes[0, 0].get_legend_handles_labels(),
+            loc="upper center", bbox_to_anchor=(0.5, 0.01), ncol=4,
+        )
+        _save(fig, folder, "event_rollouts")
+    return fig
