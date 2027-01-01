@@ -61,11 +61,15 @@ def _legend_below(fig, ax) -> None:
 
 
 def drift_curves(
-    metrics: pd.DataFrame, floor: pd.DataFrame, n_ctx: int, folder: str
+    metrics: pd.DataFrame,
+    floor: pd.DataFrame,
+    n_ctx: int,
+    folder: str,
+    checkpoint: str = "best",
 ):
     """Rollout SSIM and drift at every step, averaged over volumes and seeds."""
     data = metrics[
-        (metrics["n_ctx"] == n_ctx) & (metrics["checkpoint"] == "best")
+        (metrics["n_ctx"] == n_ctx) & (metrics["checkpoint"] == checkpoint)
     ]
     stages = _stages(data)
     with plt.rc_context(RC):
@@ -103,13 +107,19 @@ def drift_curves(
     return fig
 
 
-def effects(contrasts: pd.DataFrame, n_ctx: int, horizon: int, folder: str):
+def effects(
+    contrasts: pd.DataFrame,
+    n_ctx: int,
+    horizon: int,
+    folder: str,
+    checkpoint: str = "best",
+):
     """Difference in drift for each comparison, with intervals and seeds."""
     data = contrasts[
         (contrasts["n_ctx"] == n_ctx)
         & (contrasts["horizon"] == horizon)
         & (contrasts["measure"] == "drift")
-        & (contrasts["checkpoint"] == "best")
+        & (contrasts["checkpoint"] == checkpoint)
     ]
     stages = _stages(data)
     names = [c for c in CONTRASTS if c in set(data["contrast"])]
@@ -198,11 +208,13 @@ def training_curves(history: pd.DataFrame, n_ctx: int, folder: str):
     return fig
 
 
-def layer_activity(activity: pd.DataFrame, n_ctx: int, folder: str):
+def layer_activity(
+    activity: pd.DataFrame, n_ctx: int, folder: str, checkpoint: str = "best"
+):
     """Mean output of each neuron layer over the stage 1 rollout."""
     data = activity[
         (activity["n_ctx"] == n_ctx)
-        & (activity["checkpoint"] == "best")
+        & (activity["checkpoint"] == checkpoint)
         & (activity["stage"] == "real")
         & (activity["context"] == "rollout")
     ]
@@ -297,16 +309,21 @@ def draw_all(
     horizon: int,
     results: str,
     folder: str,
+    checkpoint: str = "best",
 ) -> list:
-    """Every figure that the finished runs allow."""
+    """Every figure that the finished runs allow, for one of the checkpoints."""
     figures = [
-        drift_curves(tables["metrics"], tables["floor"], n_ctx, folder),
+        drift_curves(
+            tables["metrics"], tables["floor"], n_ctx, folder, checkpoint
+        ),
         training_curves(tables["history"], n_ctx, folder),
     ]
     if len(contrasts):
-        figures.append(effects(contrasts, n_ctx, horizon, folder))
+        figures.append(effects(contrasts, n_ctx, horizon, folder, checkpoint))
     if len(tables["activity"]):
-        figures.append(layer_activity(tables["activity"], n_ctx, folder))
+        figures.append(
+            layer_activity(tables["activity"], n_ctx, folder, checkpoint)
+        )
     for stage in _stages(tables["metrics"]):
         figures.append(examples(results, n_ctx, stage, folder))
     return figures

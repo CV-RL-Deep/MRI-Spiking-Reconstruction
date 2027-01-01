@@ -362,7 +362,10 @@ def contrast_table(
 
 
 def primary_horizon(
-    metrics: pd.DataFrame, floor: pd.DataFrame, n_ctx: int
+    metrics: pd.DataFrame,
+    floor: pd.DataFrame,
+    n_ctx: int,
+    checkpoint: str = "best",
 ) -> int:
     """
     The full rollout, unless both carry models end below "repeat the last real
@@ -373,7 +376,7 @@ def primary_horizon(
         (metrics["k"] == last)
         & (metrics["context"] == "rollout")
         & (metrics["stage"] == "real")
-        & (metrics["checkpoint"] == "best")
+        & (metrics["checkpoint"] == checkpoint)
         & (metrics["n_ctx"] == n_ctx)
     ]
     limit = floor[(floor["k"] == last) & (floor["context"] == "rollout")]

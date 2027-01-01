@@ -31,12 +31,11 @@ from typing import Dict, List, Optional, Sequence
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
 
 from spirec.configs.config import Config
 from spirec.data.slice_store import Plan, SliceStore, build_store
 from spirec.evaluation import drift
-from spirec.inference.sequence import SlicePredictor
+from spirec.inference.position_norm import NORMS, NormPredictor
 from spirec.models import ModelBuilder
 from spirec.training.runner import (
     _write_atomic,
@@ -47,89 +46,11 @@ from spirec.training.runner import (
 from spirec.training.sequence_trainer import SequenceTrainer
 from spirec.training.stateful import parse_name, training_fingerprint
 
-NORMS = ("shared", "batch", "position")
 CHECKPOINTS = ("last", "best")
 STAGE = "real"
+PROTOCOL = 1  # The runs to check were trained with one shared average
 MIN_COST = 0.1  # Smaller effects of the statistics, relative to the error, are noise
 CARRY_PAIRS = {"snn_carry": "snn_reset", "twin_carry": "twin_reset"}
-
-
-class NormPredictor(SlicePredictor):
-    """A SlicePredictor whose BatchNorm statistics can be exchanged."""
-
-    def __init__(self, model: nn.Module, config: Config):
-        super().__init__(model, config)
-        self.norms = {
-            n: m
-            for n, m in model.named_modules()
-            if isinstance(m, nn.BatchNorm2d)
-        }
-        self.norm = "shared"
-        self.position = 0
-        self.remember()
-        self.by_position: Dict[str, torch.Tensor] = {}
-
-    def remember(self) -> None:
-        """Takes the statistics now in the model as the shared ones."""
-        self.shared = {
-            n: (m.running_mean.clone(), m.running_var.clone())
-            for n, m in self.norms.items()
-        }
-
-    def use(self, norm: str) -> None:
-        if norm not in NORMS:
-            raise ValueError(f"Unknown normalisation: {norm}")
-        if norm == "position" and not self.by_position:
-            raise RuntimeError("Call calibrate first")
-        self.norm = norm
-        for name, m in self.norms.items():
-            # Without saved statistics PyTorch uses those of the batch
-            mean, var = (None, None) if norm == "batch" else self.shared[name]
-            m.running_mean = None if mean is None else mean.clone()
-            m.running_var = None if var is None else var.clone()
-
-    def run(self, *args, **kwargs) -> torch.Tensor:
-        self.position = 0
-        return super().run(*args, **kwargs)
-
-    def __call__(self, ctx, target, state):
-        if self.norm == "position":
-            for name, m in self.norms.items():
-                table = self.by_position[name]
-                row = table[min(self.position, len(table) - 1)]
-                m.running_mean.copy_(row[0])
-                m.running_var.copy_(row[1])
-        self.position += 1
-        return super().__call__(ctx, target, state)
-
-    @torch.no_grad()
-    def calibrate(self, batches, amp: bool) -> None:
-        """Averages the statistics of each position over batches of sequences."""
-        self.use("shared")
-        sums: Dict[str, dict] = {n: {} for n in self.norms}
-        momenta = {n: m.momentum for n, m in self.norms.items()}
-        for m in self.norms.values():
-            m.momentum = 1.0  # The buffers then hold the last batch alone
-        self.model.train()
-
-        def collect(step: int) -> None:
-            for name, m in self.norms.items():
-                now = torch.stack([m.running_mean, m.running_var])
-                sums[name][step] = sums[name].get(step, 0) + now
-
-        count = 0
-        for slices, inside in batches:
-            with torch.autocast(slices.device.type, enabled=amp):
-                self.run(slices, inside, on_step=collect)
-            count += 1
-        self.model.eval()
-        for name, m in self.norms.items():
-            m.momentum = momenta[name]
-        self.by_position = {
-            n: torch.stack([s[t] for t in sorted(s)]) / count
-            for n, s in sums.items()
-        }
-        self.use("shared")
 
 
 # --------------------------------------------------------------------------
@@ -199,7 +120,7 @@ def run_worker(job_path: str) -> None:
     amp = config.train.use_amp and device.type == "cuda"
     store = SliceStore(job["store"])
     out = _paths(config.data.results_dir, part, name)
-    fingerprint = training_fingerprint(config, split)
+    fingerprint = training_fingerprint(config, split, PROTOCOL)
     t_start = time.time()
 
     evaluator = drift.DriftEvaluator(config, store, job["paths"], device)
@@ -311,7 +232,7 @@ def run_check(
             return False
         with open(path) as stream:
             mark = json.load(stream)["fingerprint"]
-        return mark == training_fingerprint(config, split)
+        return mark == training_fingerprint(config, split, PROTOCOL)
 
     def start(name, config, gpu, active):
         job = {

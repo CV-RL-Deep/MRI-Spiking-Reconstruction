@@ -11,7 +11,7 @@ import torch.nn as nn
 
 from spirec.configs.config import Config
 from spirec.data.slice_store import SliceStore
-from spirec.inference.sequence import SlicePredictor
+from spirec.inference.position_norm import NormPredictor
 from spirec.models.losses import SharedLoss
 
 STAGES = ("real", "own")
@@ -39,7 +39,7 @@ class SequenceTrainer:
     ):
         self.cfg = config
         self.model = model.to(device)
-        self.predict = SlicePredictor(self.model, config)
+        self.predict = NormPredictor(self.model, config)
         self.store = store
         self.train_names = train_names
         self.val_plan = store.val_plan(val_names, config)
@@ -72,6 +72,9 @@ class SequenceTrainer:
         if state["fingerprint"] != self.fingerprint:
             raise RuntimeError(f"{path} belongs to a run with other settings")
         self.model.load_state_dict(state["model"])
+        self.predict.remember()
+        self.predict.by_position = state["norm"]
+        self.predict.use("position")
         return state
 
     # -- Training -----------------------------------------------------------
@@ -90,6 +93,7 @@ class SequenceTrainer:
         )
 
     def _train_epoch(self, stage, epoch, optimizer, scaler) -> Dict[str, float]:
+        self.predict.use("shared")  # Unused in training, but not to be exchanged
         self.model.train()
         # Stages must not repeat each other's epochs
         offset = 0 if stage == "real" else 1000
@@ -117,28 +121,20 @@ class SequenceTrainer:
         out["skipped_steps"] = skipped
         return out
 
-    @torch.no_grad()
-    def _recalibrate_batchnorm(self, stage: str) -> None:
+    def calibrate(self, stage: str) -> None:
         """
-        Recomputes the BatchNorm averages on full sequences with carried state,
-        always the same ones, so inference uses statistics of the current weights.
+        Recomputes the BatchNorm averages of every slice position, always on the
+        same training sequences, so inference uses statistics of the current
+        weights. The context is the same as in the training of this stage.
         """
-        norms = [
-            m for m in self.model.modules() if isinstance(m, nn.BatchNorm2d)
-        ]
-        momenta = [m.momentum for m in norms]
-        for m in norms:
-            m.reset_running_stats()
-            m.momentum = None  # Plain average over all steps
-        self.model.train()
         plan = self.store.train_plan(self.train_names, self.cfg, 0, 10**6)
         batches = self.store.batches(plan, self.cfg, self.device)
-        for slices, inside in islice(
-            batches, self.cfg.seq.bn_calibration_batches
-        ):
-            self._forward(slices, inside, stage)
-        for m, momentum in zip(norms, momenta):
-            m.momentum = momentum
+        self.predict.calibrate(
+            islice(batches, self.cfg.seq.bn_calibration_batches),
+            self.amp,
+            self._own_from(stage),
+        )
+        self.predict.use("position")
 
     @torch.no_grad()
     def _validate(self, stage: str) -> Dict[str, float]:
@@ -167,8 +163,13 @@ class SequenceTrainer:
             if name.endswith("w_beta")
         }
 
-    def fit(self, stage: str) -> List[dict]:
-        """Trains a stage to its last epoch, continuing if it was interrupted."""
+    def fit(self, stage: str, start: Optional[dict] = None) -> List[dict]:
+        """
+        Trains a stage to its last epoch, continuing if it was interrupted.
+
+        start: weights to begin stage "own" with, instead of the best epoch of
+        stage "real".
+        """
         seq = self.cfg.seq
         epochs, lr = (
             (seq.epochs_real, seq.lr_real)
@@ -189,6 +190,9 @@ class SequenceTrainer:
             scaler.load_state_dict(state["scaler"])
             history, best = state["history"], state["best"]
             print(f"[{stage}] Resuming after epoch {len(history)}", flush=True)
+        elif start is not None:
+            self.model.load_state_dict(start)
+            self.predict.remember()
         elif stage == "own" and self.load("real", "best") is None:
             raise RuntimeError("Stage 'own' needs a finished stage 'real'")
 
@@ -214,7 +218,7 @@ class SequenceTrainer:
             record.update(self._train_epoch(stage, epoch, optimizer, scaler))
             record["train_seconds"] = time.time() - t_start
             record["sequences"] = seq.sequences_per_epoch
-            self._recalibrate_batchnorm(stage)
+            self.calibrate(stage)
             record.update(self._validate(stage))
             record.update(self._leaks())
             record["gpu_gb"] = (
@@ -230,6 +234,7 @@ class SequenceTrainer:
                 "fingerprint": self.fingerprint,
                 "epoch": epoch,
                 "model": self.model.state_dict(),
+                "norm": self.predict.by_position,
                 "val_loss": record["val_loss"],
             }
             is_best = record["val_loss"] < best

@@ -43,11 +43,13 @@ from spirec.training.runner import (
 )
 from spirec.training.sequence_trainer import STAGES, SequenceTrainer
 
-# Raise this when training itself changes, so old checkpoints are not continued
-PROTOCOL = 1
+# Raise this when training itself changes, so old checkpoints are not continued.
+# 2: BatchNorm averages per slice position instead of one for all slices.
+PROTOCOL = 2
 EVALUATION_FILES = (
     "evaluation/drift.py",
     "evaluation/metrics.py",
+    "inference/position_norm.py",
     "inference/sequence.py",
 )
 
@@ -145,13 +147,15 @@ def _digest(value) -> str:
     ).hexdigest()
 
 
-def training_fingerprint(config: Config, split: dict) -> str:
+def training_fingerprint(
+    config: Config, split: dict, protocol: int = PROTOCOL
+) -> str:
     """Settings and data that decide the trained weights, free of folder names."""
     settings = json.loads(json.dumps(dataclasses.asdict(config)))
     data = settings.pop("data")
     return _digest(
         {
-            "protocol": PROTOCOL,
+            "protocol": protocol,
             "settings": settings,
             "neighborhood": data["neighborhood"],
             "padded_size": data["padded_size"],
@@ -236,13 +240,21 @@ def run_worker(job_path: str) -> None:
         )
 
 
-def _evaluate(trainer, evaluator, stage, results, name) -> None:
+def _evaluate(trainer, evaluator, stage, results, name, epochs=None) -> None:
+    """
+    epochs: {"last": its number} if the model already holds the only weights to
+    score. Otherwise the best and the last epoch are loaded.
+    """
     predictor = trainer.predict
     tables, activity = [], []
-    for checkpoint in ("best", "last"):
-        epoch = trainer.load(stage, checkpoint)["epoch"]
+    main = "last" if epochs else "best"  # Gets all extras, such as the images
+    for checkpoint in epochs or ("best", "last"):
+        if epochs:
+            epoch = epochs[checkpoint]
+        else:
+            epoch = trainer.load(stage, checkpoint)["epoch"]
         contexts = ["real", "rollout"]
-        if checkpoint == "best" and predictor.carry:
+        if checkpoint == main and predictor.carry:
             contexts.append("wiped")
         for context in contexts:
             volumes, layers = evaluator.predict(
@@ -259,7 +271,7 @@ def _evaluate(trainer, evaluator, stage, results, name) -> None:
             }
             tables.append(evaluator.score(volumes).assign(**tag))
             activity.append(layers.assign(**tag))
-            if checkpoint == "best" and context == "rollout":
+            if checkpoint == main and context == "rollout":
                 _save_volumes(evaluator, volumes, results, f"{name}_{stage}")
 
     pd.concat(activity).to_csv(
