@@ -86,6 +86,27 @@ EVENT_MODELS = {
     for body in ("snn", "twin")
     if not (name == "only" and output == "slice")
 }
+
+# Scaling experiment: one change at a time to snn_carry and twin_carry.
+STEPS = 2
+LEAK = 0.8  # Share of the membrane potential kept per step, before training
+SCALES = {
+    # Starts with the same memory per slice as with 2 steps: 0.8**2 = 0.894**4
+    "steps4": dict(t_sim=4, initial_beta=LEAK ** (STEPS / 4)),
+    # 32 * 1.75 = 56 filters: 1.90M parameters, the vanilla U-Net has 1.95M
+    "wide": dict(width=1.75),
+}
+SCALE_MODELS = {
+    f"{body}_{scale}": dict(
+        architecture="spike_unet",
+        spiking=body == "snn",
+        carry=True,
+        recompute=3,
+        **change,
+    )
+    for scale, change in SCALES.items()
+    for body in ("snn", "twin")
+}
 CHECKPOINTS = ("best", "last")
 EXAMPLES = 3  # Test volumes whose rollouts go into the small results archive
 
@@ -116,7 +137,7 @@ def make_runs(
     for seed in seeds:
         for n_ctx in contexts:
             for model in models:
-                spec = {**MODELS, **EVENT_MODELS}[model]
+                spec = {**MODELS, **EVENT_MODELS, **SCALE_MODELS}[model]
                 config = copy.deepcopy(base or Config())
                 config.seed = seed
                 config.model.name = run_name(model, n_ctx, seed)
@@ -124,7 +145,12 @@ def make_runs(
                 config.data.neighborhood = n_ctx
                 config.data.weights_dir = os.path.join(root, "checkpoints")
                 config.data.results_dir = os.path.join(root, "results")
-                config.snn.t_sim = 2
+                config.model.base_filters = round(
+                    config.model.base_filters * spec.get("width", 1)
+                )
+                config.snn.t_sim = spec.get("t_sim", STEPS)
+                config.snn.initial_beta = spec.get("initial_beta", LEAK)
+                config.snn.recompute_slices = spec.get("recompute", 0)
                 config.snn.spiking = spec.get("spiking", True)
                 config.snn.stateful_across_slices = spec.get("carry", False)
                 config.encoding.inputs = spec.get("inputs", "slices")
@@ -180,6 +206,7 @@ def training_fingerprint(
     """Settings and data that decide the trained weights, free of folder names."""
     settings = json.loads(json.dumps(dataclasses.asdict(config)))
     data = settings.pop("data")
+    settings["snn"].pop("recompute_slices")  # Does not change the weights
     encoding = settings.pop("encoding")
     if encoding["inputs"].startswith("events") or encoding["predict_change"]:
         settings["encoding"] = encoding

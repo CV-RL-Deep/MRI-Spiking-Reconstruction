@@ -53,7 +53,10 @@ class SpikeARUNet(nn.Module):
 
         # 2. Encoder Pipeline
         self.enc1 = SpikingResidualBlock(
-            base_filters, surrogate_alpha=surrogate_alpha, spiking=spiking
+            base_filters,
+            surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
+            initial_beta=initial_beta,
         )
         self.down1 = SpikingConvUnit(
             base_filters,
@@ -61,10 +64,14 @@ class SpikeARUNet(nn.Module):
             stride=2,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
 
         self.enc2 = SpikingResidualBlock(
-            base_filters * 2, surrogate_alpha=surrogate_alpha, spiking=spiking
+            base_filters * 2,
+            surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
+            initial_beta=initial_beta,
         )
         self.down2 = SpikingConvUnit(
             base_filters * 2,
@@ -72,11 +79,15 @@ class SpikeARUNet(nn.Module):
             stride=2,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
 
         # 3. Bottleneck
         self.bottleneck = SpikingResidualBlock(
-            base_filters * 4, surrogate_alpha=surrogate_alpha, spiking=spiking
+            base_filters * 4,
+            surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
+            initial_beta=initial_beta,
         )
 
         # 4. Decoder Pipeline
@@ -86,6 +97,7 @@ class SpikeARUNet(nn.Module):
             base_filters * 2,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
 
         self.up1 = nn.Upsample(scale_factor=2, mode="nearest")
@@ -94,6 +106,7 @@ class SpikeARUNet(nn.Module):
             base_filters,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
 
         # 5. Non-Spiking Analog Readout

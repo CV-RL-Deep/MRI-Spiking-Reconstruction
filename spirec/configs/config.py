@@ -27,6 +27,10 @@ class SpikingConfig:
     stateful_across_slices: bool = (
         False  # Carry membrane potential forward along z-axis
     )
+    # The first slices of a training sequence whose activations are computed again
+    # in the backward pass instead of being stored. Saves memory, costs time, and
+    # does not change the gradients.
+    recompute_slices: int = 0
     target_spike_rate: float = 0.10  # Target metabolic synaptic firing rate
     lambda_rate: float = 0.05  # Weight for firing-rate regularizer
 

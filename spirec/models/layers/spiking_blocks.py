@@ -22,6 +22,7 @@ class SpikingConvUnit(nn.Module):
         padding: int = 1,
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
+        initial_beta: float = 0.8,
     ):
         super().__init__()
         self.conv = nn.Conv2d(
@@ -34,7 +35,10 @@ class SpikingConvUnit(nn.Module):
         )
         self.bn = nn.BatchNorm2d(out_channels)
         self.plif = PLIF(
-            out_channels, surrogate_alpha=surrogate_alpha, spiking=spiking
+            out_channels,
+            initial_beta=initial_beta,
+            surrogate_alpha=surrogate_alpha,
+            spiking=spiking,
         )
 
     def forward(
@@ -63,6 +67,7 @@ class SpikingResidualBlock(nn.Module):
         channels: int,
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
+        initial_beta: float = 0.8,
     ):
         super().__init__()
         self.unit1 = SpikingConvUnit(
@@ -72,6 +77,7 @@ class SpikingResidualBlock(nn.Module):
             padding=1,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
         self.unit2 = SpikingConvUnit(
             channels,
@@ -80,6 +86,7 @@ class SpikingResidualBlock(nn.Module):
             padding=1,
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
+            initial_beta=initial_beta,
         )
 
     def forward(

@@ -9,6 +9,8 @@ import psutil
 import torch
 import torch.nn as nn
 
+from torch.utils.checkpoint import checkpoint
+
 from spirec.configs.config import Config
 from spirec.data.slice_store import SliceStore
 from spirec.inference.position_norm import NormPredictor
@@ -16,6 +18,19 @@ from spirec.models.losses import SharedLoss
 
 STAGES = ("real", "own")
 OUT_OF_TIME = 75  # Exit code of a worker that stopped to fit the session
+
+
+class _Recompute:
+    """Calls the model without storing activations for the first n slices."""
+
+    def __init__(self, model: nn.Module, n: int):
+        self.model, self.left = model, n
+
+    def __call__(self, *args):
+        if self.left <= 0:
+            return self.model(*args)
+        self.left -= 1
+        return checkpoint(self.model, *args, use_reentrant=False)
 
 
 class SequenceTrainer:
@@ -86,6 +101,15 @@ class SequenceTrainer:
         with torch.autocast(self.device.type, enabled=self.amp):
             return self.predict.run(slices, inside, self._own_from(stage))
 
+    def _forward_train(self, slices, inside, stage):
+        self.predict.model = _Recompute(
+            self.model, self.cfg.snn.recompute_slices
+        )
+        try:
+            return self._forward(slices, inside, stage)
+        finally:
+            self.predict.model = self.model
+
     def _loss(self, preds, slices):
         target = slices[:, self.cfg.seq.max_context :]
         return self.loss_fn(
@@ -104,7 +128,7 @@ class SequenceTrainer:
         for slices, inside in self.store.batches(plan, self.cfg, self.device):
             optimizer.zero_grad(set_to_none=True)
             loss, parts = self._loss(
-                self._forward(slices, inside, stage), slices
+                self._forward_train(slices, inside, stage), slices
             )
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
