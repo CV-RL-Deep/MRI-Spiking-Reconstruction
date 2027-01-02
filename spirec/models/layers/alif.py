@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from spirec.models.layers.surrogate import surrogate_atan
+from spirec.models.layers.surrogate import smooth_atan, surrogate_atan
 
 
 class ALIF(nn.Module):
@@ -18,6 +18,8 @@ class ALIF(nn.Module):
         S[\tau] = \Theta(U[\tau] - V_{th}[\tau])
         U[\tau] \leftarrow U[\tau] - S[\tau] V_{th}[\tau]
         w[\tau] = \rho w[\tau-1] + S[\tau-1]
+
+    With spiking=False the 0/1 spike becomes a smooth activation, as in PLIF.
     """
 
     def __init__(
@@ -28,10 +30,12 @@ class ALIF(nn.Module):
         initial_rho: float = 0.85,
         initial_gamma: float = 0.5,
         surrogate_alpha: float = 2.0,
+        spiking: bool = True,
     ):
         super().__init__()
         self.v_0 = v_0
         self.surrogate_alpha = surrogate_alpha
+        self.activation = surrogate_atan if spiking else smooth_atan
 
         # Channel-wise parameters parameterized in unconstrained space
         raw_beta = math.log(initial_beta / (1.0 - initial_beta))
@@ -84,7 +88,7 @@ class ALIF(nn.Module):
             current = input_current_seq[tau]
             u = beta * u + current
             v_th = self.v_0 + gamma * w_adapt
-            s = surrogate_atan(u - v_th, alpha=self.surrogate_alpha)
+            s = self.activation(u - v_th, alpha=self.surrogate_alpha)
 
             # Soft reset-by-subtraction preserving residual hyperpolarization
             u = u - s * v_th
@@ -92,3 +96,19 @@ class ALIF(nn.Module):
             spikes.append(s)
 
         return torch.stack(spikes, dim=0), u, w_adapt
+
+
+class CarriedALIF(ALIF):
+    """
+    ALIF that takes the place of PLIF in a layer: its state is one object, the
+    pair of membrane potential and threshold trace.
+    """
+
+    def forward(
+        self,
+        input_current_seq: torch.Tensor,
+        u_init: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        u, trace = (None, None) if u_init is None else u_init
+        spikes, u, trace = super().forward(input_current_seq, u, trace)
+        return spikes, (u, trace)

@@ -23,6 +23,7 @@ class SpikingConfig:
         2.0  # Steepness parameter for ArcTan surrogate gradient
     )
     spiking: bool = True  # False: smooth activation instead of 0/1 spikes
+    adaptive: bool = False  # True: ALIF neurons in 'spike_unet', else PLIF
     learnable_beta: bool = True  # Enable parametric decay estimation (PLIF)
     stateful_across_slices: bool = (
         False  # Carry membrane potential forward along z-axis

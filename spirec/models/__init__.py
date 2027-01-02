@@ -46,6 +46,9 @@ class ModelBuilder:
                 surrogate_alpha=config.snn.surrogate_alpha,
                 spiking=config.snn.spiking,
                 predict_change=config.encoding.predict_change,
+                adaptation=(config.snn.initial_rho, config.snn.initial_gamma)
+                if config.snn.adaptive
+                else None,
             )
         elif arch == "spike_alif_unet":
             return SpikeALIFARUNet(

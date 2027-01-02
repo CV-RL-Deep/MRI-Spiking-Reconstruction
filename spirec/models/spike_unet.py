@@ -3,10 +3,10 @@ from typing import Any, Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from spirec.models.layers.plif import PLIF
 from spirec.models.layers.spiking_blocks import (
     SpikingConvUnit,
     SpikingResidualBlock,
+    make_neuron,
 )
 
 
@@ -19,6 +19,9 @@ class SpikeARUNet(nn.Module):
     The hidden membrane potentials are returned in metrics["state"]. Passing them
     to the next call as u_init carries them to the next slice. The readout
     membrane always starts at zero, so the output cannot simply copy the last one.
+
+    adaptation: (starting rho, starting gamma) gives every hidden layer ALIF
+    neurons. The rest of the network, and its starting weights, stay the same.
     """
 
     def __init__(
@@ -31,6 +34,7 @@ class SpikeARUNet(nn.Module):
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
         predict_change: bool = False,
+        adaptation: Optional[Tuple[float, float]] = None,
     ):
         super().__init__()
         # A change can be negative, a slice cannot
@@ -43,12 +47,13 @@ class SpikeARUNet(nn.Module):
             in_channels, base_filters, kernel_size=3, padding=1, bias=False
         )
         self.input_bn = nn.BatchNorm2d(base_filters)
-        self.input_plif = PLIF(
+        self.input_plif = make_neuron(
             base_filters,
-            v_threshold=v_threshold,
-            initial_beta=initial_beta,
-            surrogate_alpha=surrogate_alpha,
-            spiking=spiking,
+            initial_beta,
+            surrogate_alpha,
+            spiking,
+            adaptation,
+            v_threshold,
         )
 
         # 2. Encoder Pipeline
@@ -57,6 +62,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
         self.down1 = SpikingConvUnit(
             base_filters,
@@ -65,6 +71,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
         self.enc2 = SpikingResidualBlock(
@@ -72,6 +79,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
         self.down2 = SpikingConvUnit(
             base_filters * 2,
@@ -80,6 +88,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
         # 3. Bottleneck
@@ -88,6 +97,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
         # 4. Decoder Pipeline
@@ -98,6 +108,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
         self.up1 = nn.Upsample(scale_factor=2, mode="nearest")
@@ -107,6 +118,7 @@ class SpikeARUNet(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
         # 5. Non-Spiking Analog Readout

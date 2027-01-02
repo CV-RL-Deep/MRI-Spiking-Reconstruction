@@ -55,7 +55,11 @@ CONTRASTS = {
 
 
 def check_report(
-    check_root: str, runs: Dict[str, Config], n_gpus: int, temp: str
+    check_root: str,
+    runs: Dict[str, Config],
+    n_gpus: int,
+    temp: str,
+    hours_limit: float = HOURS_LIMIT,
 ) -> Tuple[bool, pd.DataFrame, str]:
     """
     Applies the stop rule of the plan to the short check runs: does every model
@@ -82,7 +86,7 @@ def check_report(
     problems = [
         f"{m} needs {gb:.1f} GB" for m, gb in rows.items() if gb > GPU_LIMIT_GB
     ]
-    if total > HOURS_LIMIT:
+    if total > hours_limit:
         problems.append(f"the experiment would take {total:.1f} session hours")
     text = (
         f"Estimated session hours for all {len(runs)} runs, scoring included: "

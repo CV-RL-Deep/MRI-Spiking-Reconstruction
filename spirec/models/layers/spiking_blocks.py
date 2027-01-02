@@ -4,7 +4,33 @@ import torch
 import torch.nn as nn
 
 from spirec.models.layers.plif import PLIF
-from spirec.models.layers.alif import ALIF
+from spirec.models.layers.alif import ALIF, CarriedALIF
+
+
+def make_neuron(
+    channels: int,
+    initial_beta: float,
+    surrogate_alpha: float,
+    spiking: bool,
+    adaptation: Optional[Tuple[float, float]] = None,
+    v_threshold: float = 1.0,
+) -> nn.Module:
+    """PLIF, or ALIF if adaptation = (starting rho, starting gamma) is given."""
+    shared = dict(
+        initial_beta=initial_beta,
+        surrogate_alpha=surrogate_alpha,
+        spiking=spiking,
+    )
+    if adaptation is None:
+        return PLIF(channels, v_threshold=v_threshold, **shared)
+    rho, gamma = adaptation
+    return CarriedALIF(
+        channels,
+        v_0=v_threshold,
+        initial_rho=rho,
+        initial_gamma=gamma,
+        **shared,
+    )
 
 
 class SpikingConvUnit(nn.Module):
@@ -23,6 +49,7 @@ class SpikingConvUnit(nn.Module):
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
         initial_beta: float = 0.8,
+        adaptation: Optional[Tuple[float, float]] = None,
     ):
         super().__init__()
         self.conv = nn.Conv2d(
@@ -34,11 +61,8 @@ class SpikingConvUnit(nn.Module):
             bias=False,
         )
         self.bn = nn.BatchNorm2d(out_channels)
-        self.plif = PLIF(
-            out_channels,
-            initial_beta=initial_beta,
-            surrogate_alpha=surrogate_alpha,
-            spiking=spiking,
+        self.plif = make_neuron(
+            out_channels, initial_beta, surrogate_alpha, spiking, adaptation
         )
 
     def forward(
@@ -68,6 +92,7 @@ class SpikingResidualBlock(nn.Module):
         surrogate_alpha: float = 2.0,
         spiking: bool = True,
         initial_beta: float = 0.8,
+        adaptation: Optional[Tuple[float, float]] = None,
     ):
         super().__init__()
         self.unit1 = SpikingConvUnit(
@@ -78,6 +103,7 @@ class SpikingResidualBlock(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
         self.unit2 = SpikingConvUnit(
             channels,
@@ -87,6 +113,7 @@ class SpikingResidualBlock(nn.Module):
             surrogate_alpha=surrogate_alpha,
             spiking=spiking,
             initial_beta=initial_beta,
+            adaptation=adaptation,
         )
 
     def forward(

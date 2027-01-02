@@ -10,6 +10,7 @@ from typing import Dict, Sequence, Tuple
 import numpy as np
 import pandas as pd
 import torch
+import torch.nn.functional as F
 
 from skimage.metrics import structural_similarity
 
@@ -65,6 +66,10 @@ def slice_metrics(truth: np.ndarray, pred: np.ndarray) -> Dict[str, float]:
         "PSNR": -10 * np.log10(max(mse, 1e-10)),
         "Grad_Error": calc_gradient_sharpness_error(truth, pred),
         "FFL": calc_focal_frequency_error(truth, pred),
+        # Above 0: the brain is too bright (white-out). Below 0: too dark
+        "Brightness_error": float((pred - truth)[brain].mean())
+        if brain.any()
+        else np.nan,
     }
 
 
@@ -202,14 +207,21 @@ class _ActivityLog:
             handle.remove()
 
     def _hook(self, name: str):
-        def record(_, __, output):
+        def record(module, _, output):
             spikes, membrane = output
+            trace = None
+            if isinstance(membrane, tuple):  # ALIF
+                membrane, trace = membrane
             per_channel = spikes.float().mean(dim=(0, 1, 3, 4))
             values = torch.stack(
                 [
                     per_channel.mean(),
                     (per_channel < 1e-3).float().mean(),  # Silent channels
                     membrane.float().abs().mean(),
+                    # Mean rise of the threshold by adaptation
+                    (F.softplus(module.w_gamma) * trace).float().mean()
+                    if trace is not None
+                    else membrane.new_zeros(()).float(),
                 ]
             )
             key = (name, self.step)
@@ -224,7 +236,7 @@ class _ActivityLog:
         if density is not None:
             key = ("input_events", self.step)
             self.sums[key] = self.sums.get(key, 0) + self.weight * np.array(
-                [float(density), 0.0, 0.0, 1.0]
+                [float(density), 0.0, 0.0, 0.0, 1.0]
             )
 
     def next_step(self, step: int) -> None:
@@ -233,7 +245,7 @@ class _ActivityLog:
     def table(self) -> pd.DataFrame:
         rows = []
         for (layer, step), total in self.sums.items():
-            activity, silent, membrane = total[:3] / total[3]
+            activity, silent, membrane, rise = total[:4] / total[4]
             rows.append(
                 {
                     "layer": layer,
@@ -241,6 +253,7 @@ class _ActivityLog:
                     "activity": activity,
                     "silent_channels": silent,
                     "membrane_abs": membrane,
+                    "threshold_rise": rise,
                 }
             )
         return pd.DataFrame(rows)

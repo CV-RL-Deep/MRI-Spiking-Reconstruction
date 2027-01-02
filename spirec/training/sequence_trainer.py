@@ -180,12 +180,19 @@ class SequenceTrainer:
         return out
 
     def _leaks(self) -> Dict[str, float]:
-        """Mean learned decay per neuron layer."""
-        return {
-            f"beta_{name}": float(torch.sigmoid(p).mean())
-            for name, p in self.model.named_parameters()
-            if name.endswith("w_beta")
+        """Mean learned decay, and ALIF settings, per neuron layer."""
+        kinds = {
+            "w_beta": ("beta", torch.sigmoid),
+            "w_rho": ("rho", torch.sigmoid),
+            "w_gamma": ("gamma", nn.functional.softplus),
         }
+        out = {}
+        for name, p in self.model.named_parameters():
+            kind = name.rsplit(".", 1)[-1]
+            if kind in kinds:
+                label, squash = kinds[kind]
+                out[f"{label}_{name}"] = float(squash(p).mean())
+        return out
 
     def fit(self, stage: str, start: Optional[dict] = None) -> List[dict]:
         """

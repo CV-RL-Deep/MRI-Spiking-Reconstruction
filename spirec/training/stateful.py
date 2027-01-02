@@ -107,6 +107,19 @@ SCALE_MODELS = {
     for scale, change in SCALES.items()
     for body in ("snn", "twin")
 }
+
+# ALIF experiment: snn_carry and twin_carry with an adaptive threshold in every
+# layer. Its trace is carried between slices together with the membrane.
+ALIF_MODELS = {
+    f"{body}_alif": dict(
+        architecture="spike_unet",
+        spiking=body == "snn",
+        carry=True,
+        recompute=3,
+        adaptive=True,
+    )
+    for body in ("snn", "twin")
+}
 CHECKPOINTS = ("best", "last")
 EXAMPLES = 3  # Test volumes whose rollouts go into the small results archive
 
@@ -137,7 +150,12 @@ def make_runs(
     for seed in seeds:
         for n_ctx in contexts:
             for model in models:
-                spec = {**MODELS, **EVENT_MODELS, **SCALE_MODELS}[model]
+                spec = {
+                    **MODELS,
+                    **EVENT_MODELS,
+                    **SCALE_MODELS,
+                    **ALIF_MODELS,
+                }[model]
                 config = copy.deepcopy(base or Config())
                 config.seed = seed
                 config.model.name = run_name(model, n_ctx, seed)
@@ -152,6 +170,7 @@ def make_runs(
                 config.snn.initial_beta = spec.get("initial_beta", LEAK)
                 config.snn.recompute_slices = spec.get("recompute", 0)
                 config.snn.spiking = spec.get("spiking", True)
+                config.snn.adaptive = spec.get("adaptive", False)
                 config.snn.stateful_across_slices = spec.get("carry", False)
                 config.encoding.inputs = spec.get("inputs", "slices")
                 config.encoding.predict_change = spec.get(
@@ -207,6 +226,8 @@ def training_fingerprint(
     settings = json.loads(json.dumps(dataclasses.asdict(config)))
     data = settings.pop("data")
     settings["snn"].pop("recompute_slices")  # Does not change the weights
+    if not settings["snn"]["adaptive"]:
+        settings["snn"].pop("adaptive")  # Older runs do not have this setting
     encoding = settings.pop("encoding")
     if encoding["inputs"].startswith("events") or encoding["predict_change"]:
         settings["encoding"] = encoding
